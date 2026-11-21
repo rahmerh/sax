@@ -5,7 +5,10 @@ Code: `.github/workflows/`, `packaging/aur/`, `Cargo.toml`
 
 ## Where it lives
 - Repo and CI: GitHub, `https://github.com/rahmerh/sax`, GitHub Actions on `ubuntu-latest`.
-- Repo secrets the workflows need: `CARGO_REGISTRY_TOKEN` (crates.io), `AUR_SSH_PRIVATE_KEY` (AUR).
+- Repo secrets the workflows need (GitHub repo settings → Secrets → Actions):
+  - `CARGO_REGISTRY_TOKEN`: crates.io API token (scope publish-update
+    for `sax`, has an expiry date). An expired token fails `publish-crate` with `403 Forbidden`.
+  - `AUR_SSH_PRIVATE_KEY`: SSH key of the AUR account that maintains `sax` and `sax-git`.
 
 ## CI (`.github/workflows/ci.yml`, pull requests into `main`)
 - The branch must be rebased onto `main` and hold no merge commits.
