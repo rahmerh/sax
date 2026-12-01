@@ -7,7 +7,7 @@ use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use tar::EntryType;
 use thiserror::Error;
-use unrar_ng::{ExtractEvent, ExtractStatus};
+use unrar_ng::ExtractEvent;
 
 use crate::config::ExtractPrefs;
 use crate::progress::{NoProgress, ProgressRead, ProgressReporter};
@@ -48,6 +48,14 @@ pub enum ExtractError {
         #[source]
         source: UnsafePathError,
     },
+    #[error("could not remove staging directory '{path}': {source}")]
+    RemoveStagingDir {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("RAR could not extract '{path}' (unrar error code {code})")]
+    RarEntry { path: PathBuf, code: i32 },
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("ZIP archive error: {0}")]
@@ -75,58 +83,103 @@ pub fn extract_archive_with_progress(
         source,
     })?;
 
-    if prefs.strip_top_level_dir {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+    if !prefs.strip_top_level_dir {
+        let dir_modes = extract_archive_to(path, out, progress)?;
+        return apply_dir_modes(out, &dir_modes, Path::new(""));
+    }
 
-        let staging_dir = out.join(format!(".extract-{ts}-staging"));
-        fs::create_dir_all(&staging_dir).map_err(|source| ExtractError::CreateOutputDir {
-            path: out.to_path_buf(),
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    let staging_dir = out.join(format!(".extract-{ts}-staging"));
+    fs::create_dir_all(&staging_dir).map_err(|source| ExtractError::CreateOutputDir {
+        path: staging_dir.clone(),
+        source,
+    })?;
+
+    let staged = extract_via_staging(path, out, &staging_dir, progress);
+
+    // Always clean up: on failure the staging dir only holds a partial extract.
+    let cleanup =
+        fs::remove_dir_all(&staging_dir).map_err(|source| ExtractError::RemoveStagingDir {
+            path: staging_dir.clone(),
+            source,
+        });
+
+    let (dir_modes, stripped) = staged?;
+    cleanup?;
+
+    apply_dir_modes(out, &dir_modes, &stripped)
+}
+
+/// Extracts into `staging_dir`, then moves the result into `out`, dropping a single top-level
+/// directory. Returns the deferred directory modes and the stripped prefix ("" when none).
+fn extract_via_staging(
+    path: &Path,
+    out: &Path,
+    staging_dir: &Path,
+    progress: &mut dyn ProgressReporter,
+) -> Result<(DirModes, PathBuf), ExtractError> {
+    let dir_modes = extract_archive_to(path, staging_dir, progress)?;
+
+    let single_entry =
+        try_get_only_child_dir(staging_dir).map_err(|source| ExtractError::ReadOutputDir {
+            path: staging_dir.to_path_buf(),
             source,
         })?;
 
-        extract_archive_to(path, &staging_dir, progress)?;
+    let source_dir = single_entry.unwrap_or_else(|| staging_dir.to_path_buf());
+    let stripped = source_dir
+        .strip_prefix(staging_dir)
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
 
-        let single_entry =
-            try_get_only_child_dir(&staging_dir).map_err(|source| ExtractError::ReadOutputDir {
-                path: staging_dir.to_path_buf(),
-                source,
-            })?;
+    move_dir_contents(&source_dir, out).map_err(|source| ExtractError::MoveStagedFiles {
+        path: source_dir,
+        source,
+    })?;
 
-        let source_dir = match single_entry {
-            Some(value) => value,
-            None => staging_dir.clone(),
+    Ok((dir_modes, stripped))
+}
+
+/// Directory modes from the archive, relative to the extraction root. They are applied last, so a
+/// read-only directory doesn't stop its own contents from being written or moved.
+type DirModes = Vec<(PathBuf, u32)>;
+
+fn apply_dir_modes(out: &Path, dir_modes: &DirModes, stripped: &Path) -> Result<(), ExtractError> {
+    // Deepest first, so a read-only parent is set after its children.
+    for (relative, mode) in dir_modes.iter().rev() {
+        let Ok(rest) = relative.strip_prefix(stripped) else {
+            continue;
         };
 
-        move_dir_contents(&source_dir, out).map_err(|source| ExtractError::MoveStagedFiles {
-            path: source_dir,
-            source,
-        })?;
+        // The stripped directory itself is gone; `out` keeps its own mode.
+        if rest.as_os_str().is_empty() {
+            continue;
+        }
 
-        fs::remove_dir_all(&staging_dir)?;
-
-        Ok(())
-    } else {
-        extract_archive_to(path, out, progress)
+        set_permissions(&out.join(rest), *mode)?;
     }
+
+    Ok(())
 }
 
 fn extract_archive_to(
     path: &Path,
     out: &Path,
     progress: &mut dyn ProgressReporter,
-) -> Result<(), ExtractError> {
+) -> Result<DirModes, ExtractError> {
     let result = match detect_archive_type(path)? {
-        ArchiveType::Zip => extract_zip(path, out, progress),
+        ArchiveType::Zip => extract_zip(path, out, progress).map(|_| DirModes::new()),
         ArchiveType::Tar => extract_tar(File::open(path)?, out, progress),
         ArchiveType::TarGz => extract_tar(GzDecoder::new(File::open(path)?), out, progress),
         ArchiveType::TarXz => extract_tar(XzDecoder::new(File::open(path)?), out, progress),
         ArchiveType::TarBz2 => extract_tar(BzDecoder::new(File::open(path)?), out, progress),
         ArchiveType::TarZst => extract_tar(ZstdDecoder::new(File::open(path)?)?, out, progress),
-        ArchiveType::SevenZip => extract_7z(path, out, progress),
-        ArchiveType::Rar => extract_rar(path, out, progress),
+        ArchiveType::SevenZip => extract_7z(path, out, progress).map(|_| DirModes::new()),
+        ArchiveType::Rar => extract_rar(path, out, progress).map(|_| DirModes::new()),
     };
 
     progress.finish();
@@ -195,11 +248,12 @@ fn extract_tar<R>(
     reader: R,
     out: &Path,
     progress: &mut dyn ProgressReporter,
-) -> Result<(), ExtractError>
+) -> Result<DirModes, ExtractError>
 where
     R: Read,
 {
     let mut archive = tar::Archive::new(reader);
+    let mut dir_modes = DirModes::new();
     progress.start("Extracting", None);
 
     for entry in archive.entries()? {
@@ -212,14 +266,20 @@ where
                 source,
             })?;
         let entry_type = entry.header().entry_type();
-        let mode = entry.header().mode().unwrap_or(0o644);
+        let mode = entry.header().mode().ok();
 
         match entry_type {
             EntryType::Directory => {
                 fs::create_dir_all(&out_path)?;
-                set_permissions(&out_path, mode)?;
+
+                if let Some(mode) = mode {
+                    let relative = out_path.strip_prefix(out).unwrap_or(&out_path);
+                    dir_modes.push((relative.to_path_buf(), mode));
+                }
             }
             EntryType::Regular => {
+                let mode = mode.unwrap_or(0o644);
+
                 if let Some(parent) = out_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -231,7 +291,7 @@ where
         }
     }
 
-    Ok(())
+    Ok(dir_modes)
 }
 
 fn extract_7z(
@@ -289,29 +349,37 @@ fn extract_rar(
 ) -> Result<(), ExtractError> {
     progress.start("Extracting", None);
 
-    let status = unrar_ng::Archive::new(path)
-        .open_for_processing()?
-        .extract_all_with_callback(out, |event| {
-            match event {
-                ExtractEvent::Start { filename, .. } => {
-                    progress.set_message(filename.display().to_string());
-                }
-                ExtractEvent::Ok { size, .. } => progress.inc(size),
-                ExtractEvent::Err { filename, .. } => {
-                    progress.set_message(filename.display().to_string());
-                }
-                ExtractEvent::LargeDictWarning { .. } => {}
-                _ => {}
-            }
+    let mut failed = None;
 
-            true
+    unrar_ng::Archive::new(path)
+        .open_for_processing()?
+        .extract_all_with_callback(out, |event| match event {
+            ExtractEvent::Start { filename, .. } => {
+                progress.set_message(filename.display().to_string());
+                true
+            }
+            ExtractEvent::Ok { size, .. } => {
+                progress.inc(size);
+                true
+            }
+            ExtractEvent::Err {
+                filename,
+                error_code,
+            } => {
+                // Stop at the first failed file; otherwise unrar carries on and sax reports success.
+                failed = Some(ExtractError::RarEntry {
+                    path: filename,
+                    code: error_code,
+                });
+                false
+            }
+            _ => true,
         })?;
 
-    if status == ExtractStatus::Cancelled {
-        progress.finish();
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
-
-    Ok(())
 }
 
 fn write_file_from_reader_with_progress(
@@ -692,6 +760,122 @@ mod tests {
         let digest = Sha1::digest(&actual);
         assert_that!(format!("{digest:x}"))
             .is_equal_to("4da7f88f69b44a3fdb705667019a65f4c6e058a3".to_owned());
+    }
+
+    /// A tar holding `top/locked/` (mode 0o555) with `top/locked/file.txt` inside it.
+    fn create_tar_with_read_only_dir(path: &Path) {
+        let mut builder = tar::Builder::new(File::create(path).unwrap());
+
+        for (name, mode) in [("top/", 0o755), ("top/locked/", 0o555)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(mode);
+            header.set_size(0);
+            builder.append_data(&mut header, name, io::empty()).unwrap();
+        }
+
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(5);
+        builder
+            .append_data(&mut header, "top/locked/file.txt", &b"hello"[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+
+    fn dir_mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn staging_dirs(out: &Path) -> Vec<PathBuf> {
+        fs::read_dir(out)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".extract-"))
+            .collect()
+    }
+
+    #[test]
+    fn extract_archive_should_extract_into_read_only_tar_dirs_and_keep_their_mode() {
+        for strip_top_level_dir in [true, false] {
+            // Arrange
+            let dir = TempDir::new().unwrap();
+            let archive_path = dir.path().join("a.tar");
+            let out_dir = dir.path().join("out");
+            create_tar_with_read_only_dir(&archive_path);
+            let locked = if strip_top_level_dir {
+                out_dir.join("locked")
+            } else {
+                out_dir.join("top/locked")
+            };
+
+            // Act
+            let actual = extract_archive(
+                &archive_path,
+                &out_dir,
+                &ExtractPrefs {
+                    strip_top_level_dir,
+                    output_mode: OutputModes::Manual,
+                },
+            );
+
+            // Assert
+            assert_that!(actual).is_ok();
+            assert_that!(locked.join("file.txt")).is_file_with_content("hello");
+            assert_that!(dir_mode(&locked)).is_equal_to(0o555);
+
+            // TempDir can't clean up a read-only dir.
+            set_permissions(&locked, 0o755).unwrap();
+        }
+    }
+
+    #[test]
+    fn extract_archive_should_extract_the_same_archive_twice_into_one_directory() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.zip");
+        let out_dir = dir.path().join("out");
+        create_zip(
+            &archive_path,
+            &[("top/", ""), ("top/nested/", ""), ("top/nested/a.txt", "a")],
+        );
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Manual,
+        };
+        extract_archive(&archive_path, &out_dir, &prefs).unwrap();
+
+        // Act
+        let actual = extract_archive(&archive_path, &out_dir, &prefs);
+
+        // Assert
+        assert_that!(actual).is_ok();
+        assert_that!(out_dir.join("nested/a.txt")).is_file_with_content("a");
+        assert_that!(staging_dirs(&out_dir)).is_empty();
+    }
+
+    #[test]
+    fn extract_archive_should_remove_staging_dir_when_extraction_fails() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.zip");
+        let out_dir = dir.path().join("out");
+        create_zip(&archive_path, &[("ok.txt", "ok"), ("../escape.txt", "x")]);
+
+        // Act
+        let actual = extract_archive(
+            &archive_path,
+            &out_dir,
+            &ExtractPrefs {
+                strip_top_level_dir: true,
+                output_mode: OutputModes::Manual,
+            },
+        );
+
+        // Assert
+        assert_that!(actual).is_err();
+        assert_that!(staging_dirs(&out_dir)).is_empty();
+        assert_that!(dir.path().join("escape.txt").exists()).is_false();
     }
 
     fn create_zip(path: &Path, entries: &[(&str, &str)]) {

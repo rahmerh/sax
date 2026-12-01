@@ -49,22 +49,37 @@ pub struct DetectArchiveTypeError {
     path: PathBuf,
 }
 
+/// Moves everything in `source_dir` into `out`. A directory that already exists in `out` is merged
+/// into, entry by entry; anything else already there is replaced.
 pub fn move_dir_contents(source_dir: &Path, out: &Path) -> io::Result<()> {
+    fs::create_dir_all(out)?;
+
     for entry in fs::read_dir(source_dir)? {
         let entry = entry?;
         let source_path = entry.path();
         let target_path = out.join(entry.file_name());
 
-        if !target_path.parent().unwrap().exists() {
-            fs::create_dir_all(target_path.parent().unwrap())?;
-        }
+        let source_is_dir = entry.file_type()?.is_dir();
+        let target = fs::symlink_metadata(&target_path).ok();
 
-        fs::rename(&source_path, &target_path)?;
+        match target {
+            Some(target) if source_is_dir && target.is_dir() => {
+                move_dir_contents(&source_path, &target_path)?;
+                fs::remove_dir(&source_path)?;
+            }
+            Some(target) if source_is_dir && target.is_symlink() => {
+                // rename can't replace a symlink with a directory; drop the link, never follow it.
+                fs::remove_file(&target_path)?;
+                fs::rename(&source_path, &target_path)?;
+            }
+            _ => fs::rename(&source_path, &target_path)?,
+        }
     }
 
     Ok(())
 }
 
+/// The path of the only entry in `path` when that entry is a real directory (not a symlink to one).
 pub fn try_get_only_child_dir(path: &Path) -> io::Result<Option<PathBuf>> {
     let mut entries = fs::read_dir(path)?;
 
@@ -76,9 +91,7 @@ pub fn try_get_only_child_dir(path: &Path) -> io::Result<Option<PathBuf>> {
         return Ok(None);
     }
 
-    let entry_path = entry.path();
-
-    Ok(entry_path.is_dir().then_some(entry_path))
+    Ok(entry.file_type()?.is_dir().then(|| entry.path()))
 }
 
 pub fn safe_join(base: &Path, rel: &Path) -> Result<PathBuf, UnsafePathError> {
@@ -200,6 +213,73 @@ mod tests {
         let expected_file = output_dir.join("nested").join("file.txt");
 
         assert_that!(expected_file).exists();
+    }
+
+    #[test]
+    fn move_dir_contents_should_merge_into_existing_dirs_and_replace_files() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+
+        let input_dir = temp_dir.path().join("in");
+        fs::create_dir_all(input_dir.join("nested")).unwrap();
+        fs::write(input_dir.join("nested/new.txt"), "new").unwrap();
+        fs::write(input_dir.join("nested/same.txt"), "updated").unwrap();
+
+        let output_dir = temp_dir.path().join("out");
+        fs::create_dir_all(output_dir.join("nested")).unwrap();
+        fs::write(output_dir.join("nested/old.txt"), "old").unwrap();
+        fs::write(output_dir.join("nested/same.txt"), "stale").unwrap();
+
+        // Act
+        let actual = move_dir_contents(&input_dir, &output_dir);
+
+        // Assert
+        assert_that!(actual).is_ok();
+        assert_that!(output_dir.join("nested/new.txt")).is_file_with_content("new");
+        assert_that!(output_dir.join("nested/old.txt")).is_file_with_content("old");
+        assert_that!(output_dir.join("nested/same.txt")).is_file_with_content("updated");
+        assert_that!(input_dir.join("nested").exists()).is_false();
+    }
+
+    #[test]
+    fn move_dir_contents_should_not_merge_through_a_symlinked_dir() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let elsewhere = temp_dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+
+        let input_dir = temp_dir.path().join("in");
+        fs::create_dir_all(input_dir.join("nested")).unwrap();
+        fs::write(input_dir.join("nested/file.txt"), "foo").unwrap();
+
+        let output_dir = temp_dir.path().join("out");
+        fs::create_dir_all(&output_dir).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, output_dir.join("nested")).unwrap();
+
+        // Act
+        let actual = move_dir_contents(&input_dir, &output_dir);
+
+        // Assert: the link is replaced by the real directory; nothing lands in its target.
+        assert_that!(actual).is_ok();
+        assert_that!(output_dir.join("nested/file.txt")).is_file_with_content("foo");
+        assert_that!(elsewhere.join("file.txt").exists()).is_false();
+    }
+
+    #[test]
+    fn try_get_only_child_dir_should_return_none_when_only_entry_is_a_symlink_to_a_dir() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let elsewhere = temp_dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let input_dir = temp_dir.path().join("in");
+        fs::create_dir_all(&input_dir).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, input_dir.join("link")).unwrap();
+
+        // Act
+        let actual = try_get_only_child_dir(&input_dir).unwrap();
+
+        // Assert
+        assert_that!(actual).is_none();
     }
 
     #[test]
