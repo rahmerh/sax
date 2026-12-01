@@ -36,7 +36,3 @@ update that file in the same commit. They describe sax as it is now, not its his
 - Test: `cargo test --locked`
 - Check like CI: `cargo fmt -- --check && cargo clippy --locked -- -D warnings`
 - Try it: `cargo run -- samples/sample.tar.gz /tmp/out` (`samples/` has one archive per format)
-
-## Backlog
-
-Empty. Add items here when something is asked for later.
