@@ -49,7 +49,7 @@ Every format writes through one `Sink` (`src/extract.rs`); the libraries only de
 - RAR: the first file unrar fails on stops the extract with `RAR could not extract '<file>': <cause>`.
 
 ## Top-level stripping
-With `strip_top_level_dir: true` (default):
+With `--strip` (default; `--no-strip` turns it off):
 1. Extract into `<out>/.extract-<nanos>-staging`.
 2. If the staging dir holds exactly one entry and it's a real directory (not a symlink), its contents
    are the result; otherwise the staging dir's contents are.

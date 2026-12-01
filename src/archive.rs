@@ -15,7 +15,7 @@ use xz2::write::XzEncoder;
 use zip::write::FullFileOptions;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
-use crate::config::CreatePrefs;
+use crate::prefs::CreatePrefs;
 use crate::progress::{NoProgress, ProgressRead, ProgressReporter};
 use crate::util::fs::{
     ArchiveType, DetectArchiveTypeError, IoResultExt, PathIoError, detect_archive_type,
@@ -408,8 +408,8 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::{
-        config::{ExtractPrefs, OutputModes},
         extract::extract_archive,
+        prefs::{ExtractPrefs, OutputModes},
     };
 
     use super::*;

@@ -1,7 +1,7 @@
 # CLI
 
-How `sax <PATH>...` decides between extracting and creating, where output goes, and the config file.
-Code: `src/cli.rs`, `src/config.rs`, `src/util/prompt.rs`, `src/theme.rs`, `src/main.rs`
+How `sax <PATH>...` decides between extracting and creating, where output goes, and the flags.
+Code: `src/cli.rs`, `src/prefs.rs`, `src/util/prompt.rs`, `src/theme.rs`, `src/main.rs`
 
 ## Picking the action
 - No paths: prints help (name, version, usage, supported formats) and exits 0.
@@ -12,13 +12,13 @@ Code: `src/cli.rs`, `src/config.rs`, `src/util/prompt.rs`, `src/theme.rs`, `src/
   An existing archive can only be archived when it isn't the first path.
 
 ## Extracting
-The output directory depends on `extract_prefs.output_mode`:
+The output directory depends on the output mode flag (see "Flags"):
 
 | Mode | 1 path | 2 paths | 3+ paths |
 |---|---|---|---|
-| `auto` | `<archive dir>/<archive stem>` | error, too many | error, too many |
-| `prompt` (default) | asks `Where do you want to extract to?` | 2nd path | error, too many |
-| `manual` | error, output directory is required | 2nd path | error, too many |
+| `--auto` | `<archive dir>/<archive stem>` | error, too many | error, too many |
+| `--prompt` (default) | asks `Where do you want to extract to?` | 2nd path | error, too many |
+| `--manual` | error, output directory is required | 2nd path | error, too many |
 
 - Stem drops the full suffix, keeping case: `Foo.tar.gz` → `Foo`.
 - Output path exists but isn't a directory: error `<path> is not a folder`.
@@ -48,18 +48,13 @@ The output directory depends on `extract_prefs.output_mode`:
   `could not ask '<question>': <cause>; pass the path as an argument instead`.
 - Behind the `Prompt` trait so tests mock it (`MockPrompt`).
 
-## Config
-- File: `$XDG_CONFIG_HOME/sax/config.yaml` if that var is set and non-empty, else `~/.config/sax/config.yaml`.
-- Missing: written with defaults on the first run that has paths. Invalid YAML: error
-  `invalid config YAML in <path>: <cause>` (the cause names the key, value and line).
-  Missing keys take their default.
-
-```yaml
-create_prefs: {}            # no options yet
-extract_prefs:
-  strip_top_level_dir: true # see docs/archives.md → "Top-level stripping"
-  output_mode: prompt       # auto | prompt | manual
-```
+## Flags
+- Extract only; creating ignores them. sax reads no config file and no environment variables.
+- `--strip` (default) / `--no-strip`: top-level stripping, see `docs/archives.md` → "Top-level stripping".
+- `--auto` / `--prompt` (default) / `--manual`: output mode, see "Extracting".
+- Two flags of one group together is a clap error (exit 2). They build `ExtractPrefs` (`src/prefs.rs`)
+  in `Cli::extract_prefs`; a flag left out takes `ExtractPrefs::default()`.
+- A lasting preference is a shell alias: `alias sax='sax --auto'`.
 
 ## Errors and exit codes
 - Any error prints one line to stderr and exits 1.

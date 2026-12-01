@@ -15,7 +15,7 @@ update that file in the same commit. They describe sax as it is now, not its his
 
 ## Stack
 
-- Rust, edition 2024. CLI via `clap`, prompts via `dialoguer`, config via `serde_yaml`.
+- Rust, edition 2024. CLI and flags via `clap`, prompts via `dialoguer`.
 - One crate per format: `zip`, `tar`, `flate2`, `xz2`, `bzip2`, `zstd`, `sevenz-rust`, `unrar-ng`.
 - Tests: unit tests inside each module (`kernal` asserts, `mockall` for the prompt, `tempfile`).
 

@@ -53,19 +53,20 @@ sax folder/ file.txt ... archive.tzst
 Creates an archive containing one or more input files or directories, creating
 all missing subdirectories.
 
-### Configuration
+### Options
 
-sax stores configuration in `~/.config/sax/config.yaml` by default, or
-`$XDG_CONFIG_HOME/sax/config.yaml` when `XDG_CONFIG_HOME` is set.
+These flags change how sax extracts. Creating archives ignores them.
 
-#### `extract_prefs`
+- `--strip` (default) / `--no-strip`: whether sax removes a single
+  top-level directory that wraps everything in the archive.
+- How sax picks the output directory:
+  - `--prompt` (default): uses the output directory argument when given,
+    otherwise asks interactively.
+  - `--auto`: derives a directory beside the archive from its name.
+  - `--manual`: requires an output directory argument.
 
-- `strip_top_level_dir`: controls whether sax removes a single
-  top-level directory from an archive before extracting into the output
-  directory. Defaults to `true`.
-- `output_mode`: controls how the extraction output directory is
-  selected. Defaults to `prompt`.
-  - `auto`: derives a directory beside the archive from its name.
-  - `prompt`: uses an output directory argument when provided, otherwise asks
-    interactively.
-  - `manual`: requires an output directory argument.
+sax has no config file. To make an option permanent, use a shell alias:
+
+```bash
+alias sax='sax --auto'
+```

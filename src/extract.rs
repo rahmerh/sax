@@ -13,7 +13,7 @@ use zip::extra_fields::ExtraField;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::archive::SEVEN_Z_UNIX_EXTENSION;
-use crate::config::ExtractPrefs;
+use crate::prefs::ExtractPrefs;
 use crate::progress::{NoProgress, ProgressRead, ProgressReporter};
 use crate::util::fs::{
     ArchiveType, DetectArchiveTypeError, IoResultExt, PathIoError, UnsafePathError,
@@ -551,7 +551,7 @@ fn extract_rar(
 
 #[cfg(test)]
 mod tests {
-    use crate::config::OutputModes;
+    use crate::prefs::OutputModes;
     use crate::progress::RecordingProgress;
     use std::os::unix::fs::PermissionsExt;
 

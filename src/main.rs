@@ -6,8 +6,8 @@ use crate::cli::Cli;
 
 mod archive;
 mod cli;
-mod config;
 mod extract;
+mod prefs;
 mod progress;
 mod theme;
 mod util;

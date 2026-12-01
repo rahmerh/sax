@@ -1,15 +1,14 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
 use clap::builder::{IntoResettable, Resettable, StyledStr};
-use clap::{CommandFactory, Parser};
+use clap::{ArgGroup, CommandFactory, Parser};
 use itertools::Itertools;
 use thiserror::Error;
 
 use crate::archive::{ArchiveError, create_archive_with_progress};
-use crate::config::{Config, ExtractPrefs, OutputModes};
 use crate::extract::{ExtractError, extract_archive_with_progress};
+use crate::prefs::{CreatePrefs, ExtractPrefs, OutputModes};
 use crate::progress::TerminalProgress;
 use crate::util::fs::{archive_stem, is_archive};
 use crate::util::prompt::{Prompt, PromptError, Prompter};
@@ -39,9 +38,31 @@ impl IntoResettable<StyledStr> for HelpTemplate {
     version,
     about = "Smart archiving and extracting utility",
     after_help = Cli::SUPPORTED_ARCHIVE_FORMATS,
-    help_template = HelpTemplate
+    help_template = HelpTemplate,
+    group(ArgGroup::new("strip_group").args(["strip", "no_strip"])),
+    group(ArgGroup::new("output_mode_group").args(["auto", "prompt", "manual"]))
 )]
 pub struct Cli {
+    /// When extracting, drop a single top-level directory the archive wraps everything in (default).
+    #[arg(long)]
+    strip: bool,
+
+    /// When extracting, keep the archive's top-level directory.
+    #[arg(long)]
+    no_strip: bool,
+
+    /// Extract into a directory beside the archive, named after it.
+    #[arg(long)]
+    auto: bool,
+
+    /// Extract into the 2nd path, or ask where when there is none (default).
+    #[arg(long)]
+    prompt: bool,
+
+    /// Extract only into the 2nd path; never ask.
+    #[arg(long)]
+    manual: bool,
+
     /// Paths to extract from or archive to.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
@@ -74,9 +95,8 @@ pub enum AppError {
     },
     #[error(transparent)]
     Prompt(#[from] PromptError),
-    /// `{:#}` prints the whole context chain, so the cause isn't lost.
-    #[error("{0:#}")]
-    Other(#[from] anyhow::Error),
+    #[error("could not print help: {0}")]
+    Help(#[source] io::Error),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,14 +121,14 @@ impl Cli {
             return Ok(());
         }
 
-        let config = Config::load_or_create()?;
+        let extract_prefs = self.extract_prefs();
         let prompt = Prompter;
-        let action = parse_action(self.paths.clone(), &prompt, &config)?;
+        let action = parse_action(self.paths.clone(), &prompt, &extract_prefs)?;
 
         match action {
             Action::Extract { archive, out } => {
                 let mut progress = TerminalProgress::stderr();
-                extract_archive_with_progress(&archive, &out, &config.extract_prefs, &mut *progress)
+                extract_archive_with_progress(&archive, &out, &extract_prefs, &mut *progress)
                     .map_err(|source| AppError::Extract {
                         archive: archive.to_path_buf(),
                         out: out.to_path_buf(),
@@ -122,7 +142,7 @@ impl Cli {
                 create_archive_with_progress(
                     input_paths,
                     &archive,
-                    &config.create_prefs,
+                    &CreatePrefs::default(),
                     &mut *progress,
                 )
                 .map_err(|source| AppError::Archive {
@@ -135,22 +155,43 @@ impl Cli {
 
     fn print_help(stdout: &mut dyn Write) -> Result<(), AppError> {
         let mut help = Vec::new();
-
         Self::command()
             .write_help(&mut help)
-            .context("failed to render help")?;
+            .and_then(|()| stdout.write_all(&help))
+            .and_then(|()| writeln!(stdout))
+            .map_err(AppError::Help)
+    }
 
-        stdout.write_all(&help).context("failed to write help")?;
-        writeln!(stdout).context("failed to write help")?;
-
-        Ok(())
+    /// Flags left out take the defaults in `ExtractPrefs::default`.
+    fn extract_prefs(&self) -> ExtractPrefs {
+        let defaults = ExtractPrefs::default();
+        let strip_top_level_dir = if self.strip {
+            true
+        } else if self.no_strip {
+            false
+        } else {
+            defaults.strip_top_level_dir
+        };
+        let output_mode = if self.auto {
+            OutputModes::Auto
+        } else if self.prompt {
+            OutputModes::Prompt
+        } else if self.manual {
+            OutputModes::Manual
+        } else {
+            defaults.output_mode
+        };
+        ExtractPrefs {
+            strip_top_level_dir,
+            output_mode,
+        }
     }
 }
 
 fn parse_action(
     paths: Vec<PathBuf>,
     prompt: &dyn Prompt,
-    config: &Config,
+    extract_prefs: &ExtractPrefs,
 ) -> Result<Action, AppError> {
     let Some(first) = paths.first() else {
         return Err(AppError::InvalidArgs(
@@ -159,7 +200,7 @@ fn parse_action(
     };
 
     if is_archive(first) && first.exists() {
-        return parse_extract_action(paths, prompt, &config.extract_prefs);
+        return parse_extract_action(paths, prompt, extract_prefs);
     }
 
     if first.exists() {
@@ -273,10 +314,7 @@ fn parse_create_action(paths: Vec<PathBuf>, prompt: &dyn Prompt) -> Result<Actio
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        config::{CreatePrefs, ExtractPrefs},
-        util::prompt::MockPrompt,
-    };
+    use crate::{prefs::ExtractPrefs, util::prompt::MockPrompt};
 
     use super::*;
     use kernal::prelude::*;
@@ -289,10 +327,10 @@ mod tests {
         // Arrange
         let input = vec![];
         let prompt = MockPrompt::new();
-        let config = Config::default();
+        let prefs = ExtractPrefs::default();
 
         // Act
-        let actual = parse_action(input, &prompt, &config);
+        let actual = parse_action(input, &prompt, &prefs);
 
         // Assert
         assert_that!(matches!(actual.unwrap_err(), AppError::InvalidArgs(_))).is_true();
@@ -306,12 +344,9 @@ mod tests {
         File::create(&archive).unwrap();
 
         let prompt = MockPrompt::new();
-        let config = Config {
-            extract_prefs: ExtractPrefs {
-                strip_top_level_dir: true,
-                output_mode: OutputModes::Auto,
-            },
-            create_prefs: CreatePrefs {},
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Auto,
         };
 
         // Act
@@ -322,7 +357,7 @@ mod tests {
                 temp_dir.path().join("extra"),
             ],
             &prompt,
-            &config,
+            &prefs,
         );
 
         // Assert
@@ -337,16 +372,13 @@ mod tests {
         File::create(&archive).unwrap();
 
         let prompt = MockPrompt::new();
-        let config = Config {
-            extract_prefs: ExtractPrefs {
-                strip_top_level_dir: true,
-                output_mode: OutputModes::Auto,
-            },
-            create_prefs: CreatePrefs {},
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Auto,
         };
 
         // Act
-        let actual = parse_action(vec![archive.clone()], &prompt, &config);
+        let actual = parse_action(vec![archive.clone()], &prompt, &prefs);
 
         // Assert
         assert_that!(&actual).is_ok();
@@ -374,7 +406,7 @@ mod tests {
             .returning(|question| Err(PromptError::not_a_terminal(question)));
 
         // Act
-        let actual = parse_action(vec![archive], &prompt, &Config::default());
+        let actual = parse_action(vec![archive], &prompt, &ExtractPrefs::default());
 
         // Assert
         let message = actual.unwrap_err().to_string();
@@ -398,16 +430,13 @@ mod tests {
             move |_| Ok(path.clone())
         });
 
-        let config = Config {
-            extract_prefs: ExtractPrefs {
-                strip_top_level_dir: true,
-                output_mode: OutputModes::Prompt,
-            },
-            create_prefs: CreatePrefs {},
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Prompt,
         };
 
         // Act
-        let actual = parse_action(vec![archive.clone()], &prompt, &config);
+        let actual = parse_action(vec![archive.clone()], &prompt, &prefs);
 
         // Assert
         assert_that!(&actual).is_ok();
@@ -430,20 +459,13 @@ mod tests {
         let expected_out = temp_dir.path().join("out/");
         let prompt = MockPrompt::new();
 
-        let config = Config {
-            extract_prefs: ExtractPrefs {
-                strip_top_level_dir: true,
-                output_mode: OutputModes::Prompt,
-            },
-            create_prefs: CreatePrefs {},
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Prompt,
         };
 
         // Act
-        let actual = parse_action(
-            vec![archive.clone(), expected_out.clone()],
-            &prompt,
-            &config,
-        );
+        let actual = parse_action(vec![archive.clone(), expected_out.clone()], &prompt, &prefs);
 
         // Assert
         assert_that!(&actual).is_ok();
@@ -464,12 +486,9 @@ mod tests {
         File::create(&archive).unwrap();
 
         let prompt = MockPrompt::new();
-        let config = Config {
-            extract_prefs: ExtractPrefs {
-                strip_top_level_dir: true,
-                output_mode: OutputModes::Prompt,
-            },
-            create_prefs: CreatePrefs {},
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Prompt,
         };
 
         // Act
@@ -480,7 +499,7 @@ mod tests {
                 temp_dir.path().join("extra"),
             ],
             &prompt,
-            &config,
+            &prefs,
         );
 
         // Assert
@@ -495,16 +514,13 @@ mod tests {
         File::create(&archive).unwrap();
 
         let prompt = MockPrompt::new();
-        let config = Config {
-            extract_prefs: ExtractPrefs {
-                strip_top_level_dir: true,
-                output_mode: OutputModes::Manual,
-            },
-            create_prefs: CreatePrefs {},
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Manual,
         };
 
         // Act
-        let actual = parse_action(vec![archive], &prompt, &config);
+        let actual = parse_action(vec![archive], &prompt, &prefs);
 
         // Assert
         assert_that!(matches!(actual.unwrap_err(), AppError::InvalidArgs(_))).is_true();
@@ -518,12 +534,9 @@ mod tests {
         File::create(&archive).unwrap();
 
         let prompt = MockPrompt::new();
-        let config = Config {
-            extract_prefs: ExtractPrefs {
-                strip_top_level_dir: true,
-                output_mode: OutputModes::Manual,
-            },
-            create_prefs: CreatePrefs {},
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Manual,
         };
 
         // Act
@@ -534,7 +547,7 @@ mod tests {
                 temp_dir.path().join("extra"),
             ],
             &prompt,
-            &config,
+            &prefs,
         );
 
         // Assert
@@ -551,20 +564,13 @@ mod tests {
         let expected_out = temp_dir.path().join("out");
 
         let prompt = MockPrompt::new();
-        let config = Config {
-            extract_prefs: ExtractPrefs {
-                strip_top_level_dir: true,
-                output_mode: OutputModes::Manual,
-            },
-            create_prefs: CreatePrefs {},
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Manual,
         };
 
         // Act
-        let actual = parse_action(
-            vec![archive.clone(), expected_out.clone()],
-            &prompt,
-            &config,
-        );
+        let actual = parse_action(vec![archive.clone(), expected_out.clone()], &prompt, &prefs);
 
         // Assert
         assert_that!(&actual).is_ok();
@@ -590,16 +596,13 @@ mod tests {
 
         let prompt = MockPrompt::new();
 
-        let config = Config {
-            extract_prefs: ExtractPrefs {
-                strip_top_level_dir: true,
-                output_mode: OutputModes::Manual,
-            },
-            create_prefs: CreatePrefs {},
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Manual,
         };
 
         // Act
-        let actual = parse_action(vec![archive, out.clone()], &prompt, &config);
+        let actual = parse_action(vec![archive, out.clone()], &prompt, &prefs);
 
         // Assert
         assert_that!(&actual).is_err();
@@ -622,10 +625,10 @@ mod tests {
         let out = temp_dir.path().join("out.zip");
 
         let prompt = MockPrompt::new();
-        let config = Config::default();
+        let prefs = ExtractPrefs::default();
 
         // Act
-        let actual = parse_action(vec![input, second_input, out], &prompt, &config);
+        let actual = parse_action(vec![input, second_input, out], &prompt, &prefs);
 
         // Assert
         assert_that!(matches!(
@@ -658,10 +661,10 @@ mod tests {
                 move |_| Ok(path.clone())
             });
 
-        let config = Config::default();
+        let prefs = ExtractPrefs::default();
 
         // Act
-        let actual = parse_action(vec![input.clone(), second_input.clone()], &prompt, &config);
+        let actual = parse_action(vec![input.clone(), second_input.clone()], &prompt, &prefs);
 
         // Assert
         assert_that!(actual).to_value().is_equal_to(Action::Create {
@@ -693,10 +696,10 @@ mod tests {
                 move |_| Ok(path.clone())
             });
 
-        let config = Config::default();
+        let prefs = ExtractPrefs::default();
 
         // Act
-        let actual = parse_action(vec![input.clone(), second_input.clone()], &prompt, &config);
+        let actual = parse_action(vec![input.clone(), second_input.clone()], &prompt, &prefs);
 
         // Assert
         assert_that!(actual).to_value().is_equal_to(Action::Create {
@@ -712,7 +715,7 @@ mod tests {
         let missing = temp_dir.path().join("missing.zip");
 
         // Act
-        let actual = parse_action(vec![missing], &MockPrompt::new(), &Config::default());
+        let actual = parse_action(vec![missing], &MockPrompt::new(), &ExtractPrefs::default());
 
         // Assert
         assert_that!(matches!(actual, Err(AppError::InvalidArgs(_)))).is_true();
@@ -733,7 +736,7 @@ mod tests {
         });
 
         // Act
-        let actual = parse_action(vec![input], &prompt, &Config::default());
+        let actual = parse_action(vec![input], &prompt, &ExtractPrefs::default());
 
         // Assert
         assert_that!(matches!(
@@ -759,7 +762,7 @@ mod tests {
         });
 
         // Act
-        let actual = parse_action(vec![input], &prompt, &Config::default());
+        let actual = parse_action(vec![input], &prompt, &ExtractPrefs::default());
 
         // Assert
         assert_that!(matches!(
@@ -784,13 +787,13 @@ mod tests {
 
         let prompt = MockPrompt::new();
 
-        let config = Config::default();
+        let prefs = ExtractPrefs::default();
 
         // Act
         let actual = parse_action(
             vec![input.clone(), second_input.clone(), out.clone()],
             &prompt,
-            &config,
+            &prefs,
         );
 
         // Assert
@@ -798,5 +801,67 @@ mod tests {
             inputs: vec![input, second_input],
             archive: out,
         });
+    }
+
+    fn prefs_from(args: &[&str]) -> ExtractPrefs {
+        Cli::try_parse_from([Cli::SAX].iter().chain(args))
+            .unwrap()
+            .extract_prefs()
+    }
+
+    #[test]
+    fn command_should_pass_clap_debug_asserts() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn extract_prefs_should_be_defaults_when_no_flags_given() {
+        // Act
+        let actual = prefs_from(&["a.zip"]);
+
+        // Assert
+        assert_that!(actual).is_equal_to(ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Prompt,
+        });
+    }
+
+    #[test]
+    fn extract_prefs_should_follow_strip_flags() {
+        assert_that!(prefs_from(&["--strip", "a.zip"]).strip_top_level_dir).is_true();
+        assert_that!(prefs_from(&["--no-strip", "a.zip"]).strip_top_level_dir).is_false();
+    }
+
+    #[test]
+    fn extract_prefs_should_follow_output_mode_flags() {
+        assert_that!(prefs_from(&["--auto", "a.zip"]).output_mode).is_equal_to(OutputModes::Auto);
+        assert_that!(prefs_from(&["--prompt", "a.zip"]).output_mode)
+            .is_equal_to(OutputModes::Prompt);
+        assert_that!(prefs_from(&["--manual", "a.zip"]).output_mode)
+            .is_equal_to(OutputModes::Manual);
+    }
+
+    #[test]
+    fn parse_should_return_err_when_flags_of_one_group_are_combined() {
+        for args in [
+            ["--strip", "--no-strip"],
+            ["--auto", "--prompt"],
+            ["--auto", "--manual"],
+            ["--prompt", "--manual"],
+        ] {
+            let actual = Cli::try_parse_from([Cli::SAX, args[0], args[1], "a.zip"]);
+
+            assert_that!(actual.unwrap_err().kind())
+                .is_equal_to(clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn help_should_list_the_flags() {
+        let help = Cli::command().render_help().to_string();
+
+        for flag in ["--strip", "--no-strip", "--auto", "--prompt", "--manual"] {
+            assert_that!(help.as_str()).contains(flag);
+        }
     }
 }
