@@ -15,8 +15,8 @@ use xz2::read::XzDecoder;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::util::fs::{
-    ArchiveType, DetectArchiveTypeError, UnsafePathError, detect_archive_type, move_dir_contents,
-    safe_join, set_permissions, try_get_only_child_dir,
+    ArchiveType, DetectArchiveTypeError, IoResultExt, PathIoError, UnsafePathError,
+    detect_archive_type, move_dir_contents, safe_join, set_permissions, try_get_only_child_dir,
 };
 
 #[derive(Debug, Error)]
@@ -56,6 +56,8 @@ pub enum ExtractError {
     },
     #[error("RAR could not extract '{path}' (unrar error code {code})")]
     RarEntry { path: PathBuf, code: i32 },
+    #[error(transparent)]
+    PathIo(#[from] PathIoError),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("ZIP archive error: {0}")]
@@ -160,7 +162,8 @@ fn apply_dir_modes(out: &Path, dir_modes: &DirModes, stripped: &Path) -> Result<
             continue;
         }
 
-        set_permissions(&out.join(rest), *mode)?;
+        let path = out.join(rest);
+        set_permissions(&path, *mode).at(&path)?;
     }
 
     Ok(())
@@ -173,11 +176,21 @@ fn extract_archive_to(
 ) -> Result<DirModes, ExtractError> {
     let result = match detect_archive_type(path)? {
         ArchiveType::Zip => extract_zip(path, out, progress).map(|_| DirModes::new()),
-        ArchiveType::Tar => extract_tar(File::open(path)?, out, progress),
-        ArchiveType::TarGz => extract_tar(GzDecoder::new(File::open(path)?), out, progress),
-        ArchiveType::TarXz => extract_tar(XzDecoder::new(File::open(path)?), out, progress),
-        ArchiveType::TarBz2 => extract_tar(BzDecoder::new(File::open(path)?), out, progress),
-        ArchiveType::TarZst => extract_tar(ZstdDecoder::new(File::open(path)?)?, out, progress),
+        ArchiveType::Tar => extract_tar(File::open(path).at(path)?, out, progress),
+        ArchiveType::TarGz => {
+            extract_tar(GzDecoder::new(File::open(path).at(path)?), out, progress)
+        }
+        ArchiveType::TarXz => {
+            extract_tar(XzDecoder::new(File::open(path).at(path)?), out, progress)
+        }
+        ArchiveType::TarBz2 => {
+            extract_tar(BzDecoder::new(File::open(path).at(path)?), out, progress)
+        }
+        ArchiveType::TarZst => extract_tar(
+            ZstdDecoder::new(File::open(path).at(path)?).at(path)?,
+            out,
+            progress,
+        ),
         ArchiveType::SevenZip => extract_7z(path, out, progress).map(|_| DirModes::new()),
         ArchiveType::Rar => extract_rar(path, out, progress).map(|_| DirModes::new()),
     };
@@ -191,7 +204,7 @@ fn extract_zip(
     out: &Path,
     progress: &mut dyn ProgressReporter,
 ) -> Result<(), ExtractError> {
-    let file = File::open(path)?;
+    let file = File::open(path).at(path)?;
     let mut archive = zip::ZipArchive::new(file)?;
     let total = zip_total_uncompressed_size(&mut archive)?;
 
@@ -208,7 +221,7 @@ fn extract_zip(
         })?;
 
         if entry.is_dir() {
-            fs::create_dir_all(&out_path)?;
+            fs::create_dir_all(&out_path).at(&out_path)?;
             continue;
         }
 
@@ -217,7 +230,7 @@ fn extract_zip(
         }
 
         if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).at(parent)?;
         }
 
         let mode = entry.unix_mode().unwrap_or(0o644);
@@ -270,7 +283,7 @@ where
 
         match entry_type {
             EntryType::Directory => {
-                fs::create_dir_all(&out_path)?;
+                fs::create_dir_all(&out_path).at(&out_path)?;
 
                 if let Some(mode) = mode {
                     let relative = out_path.strip_prefix(out).unwrap_or(&out_path);
@@ -281,7 +294,7 @@ where
                 let mode = mode.unwrap_or(0o644);
 
                 if let Some(parent) = out_path.parent() {
-                    fs::create_dir_all(parent)?;
+                    fs::create_dir_all(parent).at(parent)?;
                 }
 
                 progress.set_message(entry_path.display().to_string());
@@ -322,15 +335,16 @@ fn extract_7z(
         progress.set_message(entry.name().to_string());
 
         if entry.is_directory() {
-            fs::create_dir_all(&dest).map_err(sevenz_rust::Error::io)?;
+            fs::create_dir_all(&dest).map_err(|e| sevenz_io(e, &dest))?;
         } else {
             if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(sevenz_rust::Error::io)?;
+                fs::create_dir_all(parent).map_err(|e| sevenz_io(e, parent))?;
             }
 
-            let file = File::create(&dest).map_err(sevenz_rust::Error::io)?;
+            let file = File::create(&dest).map_err(|e| sevenz_io(e, &dest))?;
             let mut reader = ProgressRead::new(reader, progress);
-            io::copy(&mut reader, &mut io::BufWriter::new(file)).map_err(sevenz_rust::Error::io)?;
+            io::copy(&mut reader, &mut io::BufWriter::new(file))
+                .map_err(|e| sevenz_io(e, &dest))?;
         }
 
         Ok(true)
@@ -387,12 +401,17 @@ fn write_file_from_reader_with_progress(
     mode: u32,
     reader: &mut dyn Read,
     progress: &mut dyn ProgressReporter,
-) -> io::Result<()> {
-    let mut file = File::create(path)?;
+) -> Result<(), PathIoError> {
+    let mut file = File::create(path).at(path)?;
     let mut reader = ProgressRead::new(reader, progress);
-    io::copy(&mut reader, &mut file)?;
-    set_permissions(path, mode)?;
+    io::copy(&mut reader, &mut file).at(path)?;
+    set_permissions(path, mode).at(path)?;
     Ok(())
+}
+
+/// A sevenz-rust error for an I/O failure on `path` (its plain `Error::io` drops the path).
+fn sevenz_io(source: io::Error, path: &Path) -> sevenz_rust::Error {
+    sevenz_rust::Error::FileOpen(source, path.display().to_string())
 }
 
 #[cfg(test)]

@@ -66,3 +66,6 @@ extract_prefs:
 - Format failures are wrapped: `could not extract archive <a> to <out>: <cause>` and
   `could not create archive <out>: <cause>`. Causes are in `ExtractError` (`src/extract.rs`) and
   `ArchiveError` (`src/archive.rs`).
+- A file-system failure names the path it hit: `'<path>': <OS error>` (`PathIoError` via `.at(path)`
+  in `src/util/fs.rs`). New I/O calls in extract or create code use `.at(path)`; a bare `I/O error:`
+  is only left for decoder failures inside the archive stream, where the archive is already named.

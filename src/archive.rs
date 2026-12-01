@@ -15,7 +15,9 @@ use zstd::stream::write::Encoder as ZstdEncoder;
 
 use crate::config::CreatePrefs;
 use crate::progress::{NoProgress, ProgressRead, ProgressReporter};
-use crate::util::fs::{ArchiveType, DetectArchiveTypeError, detect_archive_type};
+use crate::util::fs::{
+    ArchiveType, DetectArchiveTypeError, IoResultExt, PathIoError, detect_archive_type,
+};
 
 #[derive(Debug, Error)]
 pub enum ArchiveError {
@@ -27,6 +29,8 @@ pub enum ArchiveError {
     MissingInputName { path: PathBuf },
     #[error("unsupported input type: {path}")]
     UnsupportedInputType { path: PathBuf },
+    #[error(transparent)]
+    PathIo(#[from] PathIoError),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("ZIP archive error: {0}")]
@@ -60,11 +64,11 @@ pub fn create_archive_with_progress(
     let total = total_input_bytes(&inputs)?;
 
     if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).at(parent)?;
     }
 
     // create_new: never overwrite an archive, even one that appeared after the CLI checked.
-    let file = File::create_new(out)?;
+    let file = File::create_new(out).at(out)?;
 
     progress.start("Archiving", Some(total));
     let result = write_archive(archive_type, &inputs, file, progress);
@@ -142,13 +146,13 @@ fn total_input_bytes(inputs: &[&Path]) -> Result<u64, ArchiveError> {
 
 /// File bytes under `path`. Symlinks count as 0; whether a format can store them is decided later.
 fn total_path_bytes(path: &Path) -> Result<u64, ArchiveError> {
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(path).at(path)?;
 
     if metadata.is_dir() {
         let mut total = 0;
 
-        for entry in fs::read_dir(path)? {
-            total += total_path_bytes(&entry?.path())?;
+        for entry in fs::read_dir(path).at(path)? {
+            total += total_path_bytes(&entry.at(path)?.path())?;
         }
 
         Ok(total)
@@ -181,7 +185,7 @@ fn append_zip_path(
     archive_path: &Path,
     walk: &mut Walk,
 ) -> Result<(), ArchiveError> {
-    let metadata = fs::symlink_metadata(source)?;
+    let metadata = fs::symlink_metadata(source).at(source)?;
 
     if walk.is_archive(&metadata) {
         return Ok(());
@@ -197,8 +201,8 @@ fn append_zip_path(
     if metadata.is_dir() {
         archive.add_directory_from_path(archive_path, options)?;
 
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
+        for entry in fs::read_dir(source).at(source)? {
+            let entry = entry.at(source)?;
             append_zip_path(
                 archive,
                 &entry.path(),
@@ -208,8 +212,8 @@ fn append_zip_path(
         }
     } else if metadata.is_file() {
         archive.start_file_from_path(archive_path, options)?;
-        let mut reader = ProgressRead::new(File::open(source)?, &mut *walk.progress);
-        io::copy(&mut reader, archive)?;
+        let mut reader = ProgressRead::new(File::open(source).at(source)?, &mut *walk.progress);
+        io::copy(&mut reader, archive).at(source)?;
     } else {
         return Err(ArchiveError::UnsupportedInputType {
             path: source.to_path_buf(),
@@ -237,7 +241,7 @@ fn append_tar_path<W: Write>(
     archive_path: &Path,
     walk: &mut Walk,
 ) -> Result<(), ArchiveError> {
-    let metadata = fs::symlink_metadata(source)?;
+    let metadata = fs::symlink_metadata(source).at(source)?;
 
     if walk.is_archive(&metadata) {
         return Ok(());
@@ -247,10 +251,10 @@ fn append_tar_path<W: Write>(
         .set_message(archive_path.display().to_string());
 
     if metadata.is_dir() {
-        archive.append_dir(archive_path, source)?;
+        archive.append_dir(archive_path, source).at(source)?;
 
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
+        for entry in fs::read_dir(source).at(source)? {
+            let entry = entry.at(source)?;
             append_tar_path(
                 archive,
                 &entry.path(),
@@ -264,11 +268,13 @@ fn append_tar_path<W: Write>(
         header.set_path(archive_path)?;
         header.set_cksum();
 
-        let mut reader = ProgressRead::new(File::open(source)?, &mut *walk.progress);
-        archive.append(&header, &mut reader)?;
+        let mut reader = ProgressRead::new(File::open(source).at(source)?, &mut *walk.progress);
+        archive.append(&header, &mut reader).at(source)?;
     } else if metadata.is_symlink() {
         // Stored as a link, not followed (follow_symlinks is off).
-        archive.append_path_with_name(source, archive_path)?;
+        archive
+            .append_path_with_name(source, archive_path)
+            .at(source)?;
     } else {
         return Err(ArchiveError::UnsupportedInputType {
             path: source.to_path_buf(),
@@ -296,7 +302,7 @@ fn append_7z_path(
     archive_path: &Path,
     walk: &mut Walk,
 ) -> Result<(), ArchiveError> {
-    let metadata = fs::symlink_metadata(source)?;
+    let metadata = fs::symlink_metadata(source).at(source)?;
 
     if walk.is_archive(&metadata) {
         return Ok(());
@@ -311,8 +317,8 @@ fn append_7z_path(
     if metadata.is_dir() {
         archive.push_archive_entry::<&[u8]>(entry, None)?;
 
-        for child in fs::read_dir(source)? {
-            let child = child?;
+        for child in fs::read_dir(source).at(source)? {
+            let child = child.at(source)?;
             append_7z_path(
                 archive,
                 &child.path(),
@@ -321,7 +327,7 @@ fn append_7z_path(
             )?;
         }
     } else if metadata.is_file() {
-        let reader = ProgressRead::new(File::open(source)?, &mut *walk.progress);
+        let reader = ProgressRead::new(File::open(source).at(source)?, &mut *walk.progress);
         archive.push_archive_entry(entry, Some(reader))?;
     } else {
         return Err(ArchiveError::UnsupportedInputType {
@@ -554,6 +560,28 @@ mod tests {
         ))
         .is_true();
         assert_that!(archive.exists()).is_false();
+    }
+
+    #[test]
+    fn create_archive_should_name_the_file_it_could_not_read() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("dir");
+        fs::create_dir(&input).unwrap();
+        let secret = input.join("secret.txt");
+        fs::write(&secret, "foo").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&secret).is_ok() {
+            return; // running as root: permissions don't stop it
+        }
+        let archive = temp_dir.path().join("out.tar");
+
+        // Act
+        let actual = create_archive(vec![input.as_path()], &archive, &CreatePrefs {});
+
+        // Assert
+        let message = actual.unwrap_err().to_string();
+        assert_that!(message.as_str()).starts_with(format!("'{}': ", secret.display()).as_str());
     }
 
     #[test]

@@ -16,6 +16,29 @@ pub enum UnsafePathError {
     Traversal,
 }
 
+/// An I/O error with the path it happened on, so the message says which file failed.
+#[derive(Debug, Error)]
+#[error("'{path}': {source}")]
+pub struct PathIoError {
+    path: PathBuf,
+    #[source]
+    source: io::Error,
+}
+
+pub trait IoResultExt<T> {
+    /// Attaches `path` to the error.
+    fn at(self, path: &Path) -> Result<T, PathIoError>;
+}
+
+impl<T> IoResultExt<T> for io::Result<T> {
+    fn at(self, path: &Path) -> Result<T, PathIoError> {
+        self.map_err(|source| PathIoError {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveType {
     Zip,
