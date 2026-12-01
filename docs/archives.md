@@ -22,10 +22,10 @@ Code: `src/extract.rs`, `src/archive.rs`, `src/util/fs.rs`
 - Multi-part RAR: pass the first part (`x.part01.rar`); `unrar` finds the rest beside it.
 
 ## Extracting
-- zip and tar entries go through `safe_join`: empty, absolute or `..` paths fail the whole extract with
-  `unsafe ZIP|TAR path '<p>': <reason>`. `.` parts are dropped.
-- 7z and RAR are handed to their library whole (`decompress_file`, `extract_all`); sax doesn't check
-  their paths itself.
+- zip, tar and 7z entries go through `safe_join`: empty, absolute or `..` paths fail the whole extract
+  with `unsafe ZIP|TAR|7z path '<p>': <reason>`. `.` parts are dropped. sevenz-rust joins names
+  unchecked, so sax builds the 7z path itself; an unnamed 7z directory entry is the root and is skipped.
+- RAR is handed to unrar (`extract_all_with_callback`), which does its own path checks.
 - zip and tar extract only directories and regular files. Symlinks, hard links and devices are skipped
   silently.
 - Permissions: the entry's mode masked to `0o777` (no setuid/sticky), `0o644` if it has none. Zip

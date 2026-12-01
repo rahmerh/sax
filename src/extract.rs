@@ -241,17 +241,34 @@ fn extract_7z(
 ) -> Result<(), ExtractError> {
     progress.start("Extracting", None);
 
-    sevenz_rust::decompress_file_with_extract_fn(path, out, |entry, reader, dest| {
+    let mut unsafe_path = None;
+
+    sevenz_rust::decompress_file_with_extract_fn(path, out, |entry, reader, _| {
+        // The library joins entry names onto `out` unchecked, so build the path ourselves.
+        let dest = match safe_join(out, Path::new(entry.name())) {
+            Ok(dest) => dest,
+            // An unnamed directory entry is the archive root, which `out` already is.
+            Err(UnsafePathError::Empty) if entry.is_directory() => return Ok(true),
+            Err(source) => {
+                unsafe_path = Some(ExtractError::UnsafeArchivePath {
+                    format: "7z",
+                    path: PathBuf::from(entry.name()),
+                    source,
+                });
+                return Ok(false);
+            }
+        };
+
         progress.set_message(entry.name().to_string());
 
         if entry.is_directory() {
-            fs::create_dir_all(dest).map_err(sevenz_rust::Error::io)?;
+            fs::create_dir_all(&dest).map_err(sevenz_rust::Error::io)?;
         } else {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(sevenz_rust::Error::io)?;
             }
 
-            let file = File::create(dest).map_err(sevenz_rust::Error::io)?;
+            let file = File::create(&dest).map_err(sevenz_rust::Error::io)?;
             let mut reader = ProgressRead::new(reader, progress);
             io::copy(&mut reader, &mut io::BufWriter::new(file)).map_err(sevenz_rust::Error::io)?;
         }
@@ -259,7 +276,10 @@ fn extract_7z(
         Ok(true)
     })?;
 
-    Ok(())
+    match unsafe_path {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn extract_rar(
@@ -574,6 +594,44 @@ mod tests {
         // Assert
         assert_that!(out_dir.join("package/root.txt")).is_file_with_content("hello");
         assert_that!(out_dir.join("package/nested/inner.txt")).is_file_with_content("world");
+    }
+
+    #[test]
+    fn extract_archive_should_reject_7z_entry_escaping_output_directory() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("evil.7z");
+        let out_dir = dir.path().join("out");
+
+        let mut writer = sevenz_rust::SevenZWriter::create(&archive_path).unwrap();
+        let mut entry = sevenz_rust::SevenZArchiveEntry::new();
+        entry.name = "../escape.txt".to_string();
+        entry.has_stream = true;
+        writer
+            .push_archive_entry(entry, Some(&b"pwned"[..]))
+            .unwrap();
+        writer.finish().unwrap();
+
+        // Act
+        let actual = extract_archive(
+            &archive_path,
+            &out_dir,
+            &ExtractPrefs {
+                strip_top_level_dir: false,
+                output_mode: OutputModes::Manual,
+            },
+        );
+
+        // Assert
+        assert_that!(matches!(
+            actual,
+            Err(ExtractError::UnsafeArchivePath {
+                source: UnsafePathError::Traversal,
+                ..
+            })
+        ))
+        .is_true();
+        assert_that!(dir.path().join("escape.txt").exists()).is_false();
     }
 
     #[test]
