@@ -1,6 +1,6 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use bzip2::Compression as BzCompression;
@@ -63,21 +63,71 @@ pub fn create_archive_with_progress(
         fs::create_dir_all(parent)?;
     }
 
+    // create_new: never overwrite an archive, even one that appeared after the CLI checked.
+    let file = File::create_new(out)?;
+
     progress.start("Archiving", Some(total));
-
-    let result = match archive_type {
-        ArchiveType::Zip => create_zip(&inputs, out, progress),
-        ArchiveType::Tar => create_tar_file(&inputs, out, progress),
-        ArchiveType::TarGz => create_tar_gz(&inputs, out, progress),
-        ArchiveType::TarXz => create_tar_xz(&inputs, out, progress),
-        ArchiveType::TarBz2 => create_tar_bz2(&inputs, out, progress),
-        ArchiveType::TarZst => create_tar_zst(&inputs, out, progress),
-        ArchiveType::SevenZip => create_7z(&inputs, out, progress),
-        ArchiveType::Rar => unreachable!("RAR creation was rejected before creating output"),
-    };
-
+    let result = write_archive(archive_type, &inputs, file, progress);
     progress.finish();
+
+    if result.is_err() {
+        // The file is ours and only partly written; leaving it would block a retry.
+        let _ = fs::remove_file(out);
+    }
+
     result
+}
+
+/// What every append step needs: where progress goes, and which file is the archive itself.
+struct Walk<'a> {
+    progress: &'a mut dyn ProgressReporter,
+    archive_id: (u64, u64),
+}
+
+impl Walk<'_> {
+    /// True for the archive being written, which can sit inside an input directory.
+    fn is_archive(&self, metadata: &fs::Metadata) -> bool {
+        (metadata.dev(), metadata.ino()) == self.archive_id
+    }
+}
+
+fn write_archive(
+    archive_type: ArchiveType,
+    inputs: &[&Path],
+    file: File,
+    progress: &mut dyn ProgressReporter,
+) -> Result<(), ArchiveError> {
+    let metadata = file.metadata()?;
+    let mut walk = Walk {
+        progress,
+        archive_id: (metadata.dev(), metadata.ino()),
+    };
+    let walk = &mut walk;
+
+    match archive_type {
+        ArchiveType::Zip => create_zip(inputs, file, walk),
+        ArchiveType::Tar => create_tar(inputs, file, walk).map(drop),
+        ArchiveType::TarGz => {
+            let encoder = GzEncoder::new(file, GzCompression::default());
+            create_tar(inputs, encoder, walk)?.finish()?;
+            Ok(())
+        }
+        ArchiveType::TarXz => {
+            create_tar(inputs, XzEncoder::new(file, 6), walk)?.finish()?;
+            Ok(())
+        }
+        ArchiveType::TarBz2 => {
+            let encoder = BzEncoder::new(file, BzCompression::default());
+            create_tar(inputs, encoder, walk)?.finish()?;
+            Ok(())
+        }
+        ArchiveType::TarZst => {
+            create_tar(inputs, ZstdEncoder::new(file, 0)?, walk)?.finish()?;
+            Ok(())
+        }
+        ArchiveType::SevenZip => create_7z(inputs, file, walk),
+        ArchiveType::Rar => unreachable!("RAR creation was rejected before creating output"),
+    }
 }
 
 fn total_input_bytes(inputs: &[&Path]) -> Result<u64, ArchiveError> {
@@ -90,6 +140,7 @@ fn total_input_bytes(inputs: &[&Path]) -> Result<u64, ArchiveError> {
     Ok(total)
 }
 
+/// File bytes under `path`. Symlinks count as 0; whether a format can store them is decided later.
 fn total_path_bytes(path: &Path) -> Result<u64, ArchiveError> {
     let metadata = fs::symlink_metadata(path)?;
 
@@ -103,6 +154,8 @@ fn total_path_bytes(path: &Path) -> Result<u64, ArchiveError> {
         Ok(total)
     } else if metadata.is_file() {
         Ok(metadata.len())
+    } else if metadata.is_symlink() {
+        Ok(0)
     } else {
         Err(ArchiveError::UnsupportedInputType {
             path: path.to_path_buf(),
@@ -110,16 +163,12 @@ fn total_path_bytes(path: &Path) -> Result<u64, ArchiveError> {
     }
 }
 
-fn create_zip(
-    inputs: &[&Path],
-    out: &Path,
-    progress: &mut dyn ProgressReporter,
-) -> Result<(), ArchiveError> {
-    let mut archive = zip::ZipWriter::new(File::create(out)?);
+fn create_zip(inputs: &[&Path], file: File, walk: &mut Walk) -> Result<(), ArchiveError> {
+    let mut archive = zip::ZipWriter::new(file);
 
     for input in inputs {
         let name = input_name(input)?;
-        append_zip_path(&mut archive, input, &name, progress)?;
+        append_zip_path(&mut archive, input, &name, walk)?;
     }
 
     archive.finish()?;
@@ -130,14 +179,20 @@ fn append_zip_path(
     archive: &mut zip::ZipWriter<File>,
     source: &Path,
     archive_path: &Path,
-    progress: &mut dyn ProgressReporter,
+    walk: &mut Walk,
 ) -> Result<(), ArchiveError> {
     let metadata = fs::symlink_metadata(source)?;
+
+    if walk.is_archive(&metadata) {
+        return Ok(());
+    }
+
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(metadata.permissions().mode());
 
-    progress.set_message(archive_path.display().to_string());
+    walk.progress
+        .set_message(archive_path.display().to_string());
 
     if metadata.is_dir() {
         archive.add_directory_from_path(archive_path, options)?;
@@ -148,12 +203,13 @@ fn append_zip_path(
                 archive,
                 &entry.path(),
                 &archive_path.join(entry.file_name()),
-                progress,
+                walk,
             )?;
         }
     } else if metadata.is_file() {
         archive.start_file_from_path(archive_path, options)?;
-        copy_with_progress(File::open(source)?, archive, progress)?;
+        let mut reader = ProgressRead::new(File::open(source)?, &mut *walk.progress);
+        io::copy(&mut reader, archive)?;
     } else {
         return Err(ArchiveError::UnsupportedInputType {
             path: source.to_path_buf(),
@@ -163,66 +219,13 @@ fn append_zip_path(
     Ok(())
 }
 
-fn create_tar_file(
-    inputs: &[&Path],
-    out: &Path,
-    progress: &mut dyn ProgressReporter,
-) -> Result<(), ArchiveError> {
-    create_tar(inputs, File::create(out)?, progress)?;
-    Ok(())
-}
-
-fn create_tar_gz(
-    inputs: &[&Path],
-    out: &Path,
-    progress: &mut dyn ProgressReporter,
-) -> Result<(), ArchiveError> {
-    let encoder = GzEncoder::new(File::create(out)?, GzCompression::default());
-    create_tar(inputs, encoder, progress)?.finish()?;
-    Ok(())
-}
-
-fn create_tar_xz(
-    inputs: &[&Path],
-    out: &Path,
-    progress: &mut dyn ProgressReporter,
-) -> Result<(), ArchiveError> {
-    let encoder = XzEncoder::new(File::create(out)?, 6);
-    create_tar(inputs, encoder, progress)?.finish()?;
-    Ok(())
-}
-
-fn create_tar_bz2(
-    inputs: &[&Path],
-    out: &Path,
-    progress: &mut dyn ProgressReporter,
-) -> Result<(), ArchiveError> {
-    let encoder = BzEncoder::new(File::create(out)?, BzCompression::default());
-    create_tar(inputs, encoder, progress)?.finish()?;
-    Ok(())
-}
-
-fn create_tar_zst(
-    inputs: &[&Path],
-    out: &Path,
-    progress: &mut dyn ProgressReporter,
-) -> Result<(), ArchiveError> {
-    let encoder = ZstdEncoder::new(File::create(out)?, 0)?;
-    create_tar(inputs, encoder, progress)?.finish()?;
-    Ok(())
-}
-
-fn create_tar<W: Write>(
-    inputs: &[&Path],
-    writer: W,
-    progress: &mut dyn ProgressReporter,
-) -> Result<W, ArchiveError> {
+fn create_tar<W: Write>(inputs: &[&Path], writer: W, walk: &mut Walk) -> Result<W, ArchiveError> {
     let mut archive = tar::Builder::new(writer);
     archive.follow_symlinks(false);
 
     for input in inputs {
         let name = input_name(input)?;
-        append_tar_path(&mut archive, input, &name, progress)?;
+        append_tar_path(&mut archive, input, &name, walk)?;
     }
 
     Ok(archive.into_inner()?)
@@ -232,10 +235,16 @@ fn append_tar_path<W: Write>(
     archive: &mut tar::Builder<W>,
     source: &Path,
     archive_path: &Path,
-    progress: &mut dyn ProgressReporter,
+    walk: &mut Walk,
 ) -> Result<(), ArchiveError> {
     let metadata = fs::symlink_metadata(source)?;
-    progress.set_message(archive_path.display().to_string());
+
+    if walk.is_archive(&metadata) {
+        return Ok(());
+    }
+
+    walk.progress
+        .set_message(archive_path.display().to_string());
 
     if metadata.is_dir() {
         archive.append_dir(archive_path, source)?;
@@ -246,7 +255,7 @@ fn append_tar_path<W: Write>(
                 archive,
                 &entry.path(),
                 &archive_path.join(entry.file_name()),
-                progress,
+                walk,
             )?;
         }
     } else if metadata.is_file() {
@@ -255,8 +264,11 @@ fn append_tar_path<W: Write>(
         header.set_path(archive_path)?;
         header.set_cksum();
 
-        let mut reader = ProgressRead::new(File::open(source)?, progress);
+        let mut reader = ProgressRead::new(File::open(source)?, &mut *walk.progress);
         archive.append(&header, &mut reader)?;
+    } else if metadata.is_symlink() {
+        // Stored as a link, not followed (follow_symlinks is off).
+        archive.append_path_with_name(source, archive_path)?;
     } else {
         return Err(ArchiveError::UnsupportedInputType {
             path: source.to_path_buf(),
@@ -266,16 +278,12 @@ fn append_tar_path<W: Write>(
     Ok(())
 }
 
-fn create_7z(
-    inputs: &[&Path],
-    out: &Path,
-    progress: &mut dyn ProgressReporter,
-) -> Result<(), ArchiveError> {
-    let mut archive = SevenZWriter::create(out)?;
+fn create_7z(inputs: &[&Path], file: File, walk: &mut Walk) -> Result<(), ArchiveError> {
+    let mut archive = SevenZWriter::new(file)?;
 
     for input in inputs {
         let name = input_name(input)?;
-        append_7z_path(&mut archive, input, &name, progress)?;
+        append_7z_path(&mut archive, input, &name, walk)?;
     }
 
     archive.finish()?;
@@ -286,13 +294,19 @@ fn append_7z_path(
     archive: &mut SevenZWriter<File>,
     source: &Path,
     archive_path: &Path,
-    progress: &mut dyn ProgressReporter,
+    walk: &mut Walk,
 ) -> Result<(), ArchiveError> {
     let metadata = fs::symlink_metadata(source)?;
+
+    if walk.is_archive(&metadata) {
+        return Ok(());
+    }
+
     let name = archive_path.to_string_lossy().replace('\\', "/");
     let entry = SevenZArchiveEntry::from_path(source, name);
 
-    progress.set_message(archive_path.display().to_string());
+    walk.progress
+        .set_message(archive_path.display().to_string());
 
     if metadata.is_dir() {
         archive.push_archive_entry::<&[u8]>(entry, None)?;
@@ -303,11 +317,11 @@ fn append_7z_path(
                 archive,
                 &child.path(),
                 &archive_path.join(child.file_name()),
-                progress,
+                walk,
             )?;
         }
     } else if metadata.is_file() {
-        let reader = ProgressRead::new(File::open(source)?, progress);
+        let reader = ProgressRead::new(File::open(source)?, &mut *walk.progress);
         archive.push_archive_entry(entry, Some(reader))?;
     } else {
         return Err(ArchiveError::UnsupportedInputType {
@@ -316,15 +330,6 @@ fn append_7z_path(
     }
 
     Ok(())
-}
-
-fn copy_with_progress<R: Read, W: Write>(
-    reader: R,
-    writer: &mut W,
-    progress: &mut dyn ProgressReporter,
-) -> io::Result<u64> {
-    let mut reader = ProgressRead::new(reader, progress);
-    io::copy(&mut reader, writer)
 }
 
 fn input_name(path: &Path) -> Result<PathBuf, ArchiveError> {
@@ -455,6 +460,100 @@ mod tests {
         .unwrap();
 
         assert_that!(extracted_dir.join("file.txt")).is_file_with_content("foo");
+    }
+
+    #[test]
+    fn create_archive_should_store_symlinks_in_tar_as_links() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("dir");
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("a.txt"), "foo").unwrap();
+        std::os::unix::fs::symlink("a.txt", input.join("link")).unwrap();
+        let archive = temp_dir.path().join("out.tar");
+
+        // Act
+        create_archive(vec![input.as_path()], &archive, &CreatePrefs {}).unwrap();
+
+        // Assert
+        let mut tar = tar::Archive::new(File::open(&archive).unwrap());
+        let link = tar
+            .entries()
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.path().unwrap() == Path::new("dir/link"))
+            .unwrap();
+        assert_that!(link.header().entry_type()).is_equal_to(tar::EntryType::Symlink);
+        assert_that!(link.link_name().unwrap().unwrap().into_owned())
+            .is_equal_to(PathBuf::from("a.txt"));
+    }
+
+    #[test]
+    fn create_archive_should_leave_out_the_archive_when_it_is_inside_an_input() {
+        for name in ["out.zip", "out.tar", "out.7z"] {
+            // Arrange
+            let temp_dir = TempDir::new().unwrap();
+            let input = temp_dir.path().join("dir");
+            fs::create_dir(&input).unwrap();
+            fs::write(input.join("a.txt"), "foo").unwrap();
+            let archive = input.join(name);
+
+            // Act
+            create_archive(vec![input.as_path()], &archive, &CreatePrefs {}).unwrap();
+
+            // Assert
+            let extracted_dir = temp_dir.path().join("extracted");
+            extract_archive(
+                &archive,
+                &extracted_dir,
+                &ExtractPrefs {
+                    strip_top_level_dir: false,
+                    output_mode: OutputModes::Manual,
+                },
+            )
+            .unwrap();
+            assert_that!(extracted_dir.join("dir/a.txt")).is_file_with_content("foo");
+            assert_that!(extracted_dir.join("dir").join(name).exists()).is_false();
+        }
+    }
+
+    #[test]
+    fn create_archive_should_not_overwrite_an_existing_archive() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let file = temp_dir.path().join("file.txt");
+        fs::write(&file, "foo").unwrap();
+        let archive = temp_dir.path().join("out.zip");
+        fs::write(&archive, "keep me").unwrap();
+
+        // Act
+        let actual = create_archive(vec![file.as_path()], &archive, &CreatePrefs {});
+
+        // Assert
+        assert_that!(actual).is_err();
+        assert_that!(&archive).is_file_with_content("keep me");
+    }
+
+    #[test]
+    fn create_archive_should_remove_the_partial_archive_when_creating_fails() {
+        // Arrange: zip can't store symlinks, so this fails after the archive file exists.
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("dir");
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("a.txt"), "foo").unwrap();
+        std::os::unix::fs::symlink("a.txt", input.join("link")).unwrap();
+        let archive = temp_dir.path().join("out.zip");
+
+        // Act
+        let actual = create_archive(vec![input.as_path()], &archive, &CreatePrefs {});
+
+        // Assert
+        assert_that!(matches!(
+            actual,
+            Err(ArchiveError::UnsupportedInputType { .. })
+        ))
+        .is_true();
+        assert_that!(archive.exists()).is_false();
     }
 
     #[test]

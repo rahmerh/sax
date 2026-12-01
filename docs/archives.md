@@ -46,6 +46,11 @@ With `strip_top_level_dir: true` (default):
 - zip and 7z walk the tree themselves and store files and dirs with their Unix mode; any other entry
   (a symlink, a socket) fails with `unsupported input type: <path>`.
 - An input with no file name (`/`, `..`) fails with `input path has no file name: <path>`.
+- The archive is opened with `create_new`, so an existing file is never overwritten, even one that
+  appeared after the CLI checked.
+- The archive itself is skipped when it lies inside an input directory (matched by device and inode),
+  so `sax dir dir/out.tar` doesn't archive its own growing output.
+- If creating fails, the partly written archive is deleted.
 
 ## Tests
 - Fixtures are embedded as bytes from `samples/` (one per format, plus `flatten-sample.tar` for stripping
