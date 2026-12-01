@@ -7,8 +7,8 @@ Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/aur/`
 - Repo and CI: GitHub, `https://github.com/rahmerh/sax`, GitHub Actions on `ubuntu-latest`.
 - All work happens on `main`; there are no release branches or pull requests.
 - Repo secrets the workflows need (GitHub repo settings → Secrets → Actions):
-  - `CARGO_REGISTRY_TOKEN`: crates.io API token (scope publish-update
-    for `sax`, has an expiry date). An expired token fails `publish-crate` with `403 Forbidden`.
+  - `CARGO_REGISTRY_TOKEN`: crates.io API token, scope publish-update for `sax`, with an expiry date.
+    An expired token fails `publish-crate` with `403 Forbidden`.
   - `AUR_SSH_PRIVATE_KEY`: SSH key of the AUR account that maintains `sax` and `sax-git`.
 
 ## Versions
