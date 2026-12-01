@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -109,13 +109,6 @@ pub fn safe_join(base: &Path, rel: &Path) -> Result<PathBuf, UnsafePathError> {
     Ok(base.join(clean))
 }
 
-pub fn write_file_from_reader(path: &Path, mode: u32, reader: &mut dyn Read) -> io::Result<()> {
-    let mut file = fs::File::create(path)?;
-    io::copy(reader, &mut file)?;
-    set_permissions(path, mode)?;
-    Ok(())
-}
-
 pub fn set_permissions(path: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))
 }
@@ -157,10 +150,6 @@ pub fn archive_stem(path: &Path) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
     use kernal::prelude::*;
     use tempfile::TempDir;
 
@@ -335,43 +324,6 @@ mod tests {
 
         // Assert
         assert_that!(actual).is_equal_to(PathBuf::from("/tmp/foo/bar"));
-    }
-
-    #[test]
-    fn write_file_from_reader_should_write_contents_of_reader_to_file() {
-        // Arrange
-        let temp_dir = TempDir::new().unwrap();
-
-        let output_path = temp_dir.path().join("output.txt");
-        let mut reader = Cursor::new("file contents");
-
-        // Act
-        let actual = write_file_from_reader(&output_path, 0o644, &mut reader);
-
-        // Assert
-        assert_that!(actual).is_ok();
-        assert_that!(output_path).is_file_with_content("file contents");
-    }
-
-    #[test]
-    fn write_file_from_reader_should_set_permissions_correctly() {
-        // Arrange
-        let temp_dir = TempDir::new().unwrap();
-
-        let output_path = temp_dir.path().join("executable");
-        let mut reader = Cursor::new([]);
-
-        let input = 0o755;
-
-        // Act
-        let actual = write_file_from_reader(&output_path, input, &mut reader);
-
-        // Assert
-        assert_that!(actual).is_ok();
-
-        let permissions = fs::metadata(output_path).unwrap().permissions().mode() & 0o777;
-
-        assert_that!(permissions).is_equal_to(input);
     }
 
     #[test]

@@ -42,6 +42,8 @@ sax archive.tzst out/
 
 Extracts the contents of an archive into the output directory, creating it if needed.
 
+While it works, sax shows a progress bar on stderr when that is a terminal.
+
 #### Archiving files and directories
 
 ```bash

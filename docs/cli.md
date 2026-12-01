@@ -34,6 +34,14 @@ The output directory depends on `extract_prefs.output_mode`:
 - Duplicate inputs are added once. Missing parent dirs of the archive are created.
 - Each input goes in at the archive root under its own file name; directories keep their tree.
 
+## Progress
+- While extracting or creating, a progress line goes to stderr: `Extracting` or `Archiving`, bytes done,
+  elapsed time and the current entry, which is truncated to fit the terminal width. It is cleared when done.
+- With a known total (creating; extracting zip), it is a bar over uncompressed bytes. Tar, 7z and rar
+  extraction have no total up front, so they show a spinner with bytes so far.
+- Only shown when stderr is a terminal; piped or redirected runs print nothing extra.
+  Code: `src/progress.rs` (`ProgressReporter`, `ProgressRead` counts bytes as they are read).
+
 ## Prompts
 - `dialoguer` text input with the theme in `src/theme.rs` (cyan `➜`/`›`, red `✘`).
 - Behind the `Prompt` trait so tests mock it (`MockPrompt`).
