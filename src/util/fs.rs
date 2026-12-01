@@ -102,6 +102,58 @@ pub fn move_dir_contents(source_dir: &Path, out: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates `dir` and its missing parents below `root`. A symlink on the way is replaced by a real
+/// directory, never followed, so nothing ends up outside `root` through a link already there.
+pub fn create_dir_no_follow(root: &Path, dir: &Path) -> io::Result<()> {
+    let relative = dir.strip_prefix(root).map_err(|_| {
+        io::Error::other(format!(
+            "'{}' is not inside '{}'",
+            dir.display(),
+            root.display()
+        ))
+    })?;
+
+    let mut current = root.to_path_buf();
+    for part in relative.components() {
+        current.push(part);
+
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(metadata) if metadata.is_symlink() => {
+                fs::remove_file(&current)?;
+                fs::create_dir(&current)?;
+            }
+            // A file in the way: create_dir reports it ("File exists").
+            Ok(_) => fs::create_dir(&current)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&current)?,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
+}
+
+/// Gets `file` (below `root`) ready to be written fresh: parents as in [`create_dir_no_follow`],
+/// and whatever non-directory is already at `file` is removed, so a symlink or hard link there
+/// is replaced instead of written through.
+pub fn prepare_file_path(root: &Path, file: &Path) -> io::Result<()> {
+    if let Some(parent) = file.parent() {
+        create_dir_no_follow(root, parent)?;
+    }
+
+    if fs::symlink_metadata(file).is_ok_and(|metadata| !metadata.is_dir()) {
+        fs::remove_file(file)?;
+    }
+
+    Ok(())
+}
+
+/// Bytes an unprivileged user can still write on the file system holding `path`.
+pub fn available_space(path: &Path) -> io::Result<u64> {
+    let stats = rustix::fs::statvfs(path)?;
+    Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+}
+
 /// The path of the only entry in `path` when that entry is a real directory (not a symlink to one).
 pub fn try_get_only_child_dir(path: &Path) -> io::Result<Option<PathBuf>> {
     let mut entries = fs::read_dir(path)?;

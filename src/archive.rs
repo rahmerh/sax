@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use bzip2::Compression as BzCompression;
 use bzip2::write::BzEncoder;
@@ -9,8 +10,9 @@ use flate2::Compression as GzCompression;
 use flate2::write::GzEncoder;
 use sevenz_rust::{SevenZArchiveEntry, SevenZWriter};
 use thiserror::Error;
+use time::OffsetDateTime;
 use xz2::write::XzEncoder;
-use zip::write::SimpleFileOptions;
+use zip::write::FullFileOptions;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
 use crate::config::CreatePrefs;
@@ -29,6 +31,12 @@ pub enum ArchiveError {
     MissingInputName { path: PathBuf },
     #[error("unsupported input type: {path}")]
     UnsupportedInputType { path: PathBuf },
+    #[error("{source}; also could not remove the partial archive '{path}': {cleanup}")]
+    CleanupFailed {
+        source: Box<ArchiveError>,
+        path: PathBuf,
+        cleanup: io::Error,
+    },
     #[error(transparent)]
     PathIo(#[from] PathIoError),
     #[error("I/O error: {0}")]
@@ -74,12 +82,18 @@ pub fn create_archive_with_progress(
     let result = write_archive(archive_type, &inputs, file, progress);
     progress.finish();
 
-    if result.is_err() {
-        // The file is ours and only partly written; leaving it would block a retry.
-        let _ = fs::remove_file(out);
+    // On failure the file is ours and only partly written; leaving it would block a retry.
+    match result {
+        Err(err) => match fs::remove_file(out) {
+            Ok(()) => Err(err),
+            Err(cleanup) => Err(ArchiveError::CleanupFailed {
+                source: Box::new(err),
+                path: out.to_path_buf(),
+                cleanup,
+            }),
+        },
+        ok => ok,
     }
-
-    result
 }
 
 /// What every append step needs: where progress goes, and which file is the archive itself.
@@ -191,9 +205,27 @@ fn append_zip_path(
         return Ok(());
     }
 
-    let options = SimpleFileOptions::default()
+    let mut options = FullFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(metadata.permissions().mode());
+
+    if let Ok(modified) = metadata.modified() {
+        // DOS time has no zone (sax writes UTC), so also store the Unix time in the extended
+        // timestamp field ("UT"), which unzip, 7-Zip, libarchive and sax read first.
+        if let Ok(dos) = zip::DateTime::try_from(OffsetDateTime::from(modified)) {
+            options = options.last_modified_time(dos);
+        }
+
+        if let Some(seconds) = modified
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u32::try_from(since.as_secs()).ok())
+        {
+            let mut field = vec![ZIP_TIMESTAMP_HAS_MTIME];
+            field.extend_from_slice(&seconds.to_le_bytes());
+            options.add_extra_data(ZIP_EXTENDED_TIMESTAMP, field, false)?;
+        }
+    }
 
     walk.progress
         .set_message(archive_path.display().to_string());
@@ -309,7 +341,9 @@ fn append_7z_path(
     }
 
     let name = archive_path.to_string_lossy().replace('\\', "/");
-    let entry = SevenZArchiveEntry::from_path(source, name);
+    let mut entry = SevenZArchiveEntry::from_path(source, name);
+    entry.has_windows_attributes = true;
+    entry.windows_attributes = seven_z_attributes(&metadata);
 
     walk.progress
         .set_message(archive_path.display().to_string());
@@ -336,6 +370,27 @@ fn append_7z_path(
     }
 
     Ok(())
+}
+
+/// Zip extra field id for the extended timestamp ("UT"), and its flag for "holds mtime".
+const ZIP_EXTENDED_TIMESTAMP: u16 = 0x5455;
+const ZIP_TIMESTAMP_HAS_MTIME: u8 = 0x01;
+
+/// p7zip's flag for "the high 16 bits of the attributes hold a Unix mode".
+pub const SEVEN_Z_UNIX_EXTENSION: u32 = 0x8000;
+const WINDOWS_DIRECTORY: u32 = 0x10;
+const WINDOWS_ARCHIVE: u32 = 0x20;
+
+/// 7z attributes the way p7zip writes them: the Unix mode (with file type) in the high 16 bits,
+/// so 7-Zip and sax restore it, plus the Windows directory or archive flag.
+fn seven_z_attributes(metadata: &fs::Metadata) -> u32 {
+    let kind = if metadata.is_dir() {
+        WINDOWS_DIRECTORY
+    } else {
+        WINDOWS_ARCHIVE
+    };
+
+    ((metadata.mode() & 0xFFFF) << 16) | SEVEN_Z_UNIX_EXTENSION | kind
 }
 
 fn input_name(path: &Path) -> Result<PathBuf, ArchiveError> {
@@ -582,6 +637,66 @@ mod tests {
         // Assert
         let message = actual.unwrap_err().to_string();
         assert_that!(message.as_str()).starts_with(format!("'{}': ", secret.display()).as_str());
+    }
+
+    #[test]
+    fn created_archives_should_keep_modes_and_modification_times() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        // Even seconds: zip's DOS time has 2-second steps.
+        let file_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let dir_time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+
+        for name in [
+            "out.zip",
+            "out.tar",
+            "out.tar.gz",
+            "out.tar.xz",
+            "out.tar.bz2",
+            "out.tar.zst",
+            "out.7z",
+        ] {
+            // Arrange
+            let temp_dir = TempDir::new().unwrap();
+            let input = temp_dir.path().join("dir");
+            fs::create_dir_all(input.join("private")).unwrap();
+            let script = input.join("private/run.sh");
+            fs::write(&script, "#!/bin/sh").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            File::options()
+                .write(true)
+                .open(&script)
+                .unwrap()
+                .set_modified(file_time)
+                .unwrap();
+            fs::set_permissions(input.join("private"), fs::Permissions::from_mode(0o750)).unwrap();
+            File::open(input.join("private"))
+                .unwrap()
+                .set_modified(dir_time)
+                .unwrap();
+            let archive = temp_dir.path().join(name);
+
+            // Act
+            create_archive(vec![input.as_path()], &archive, &CreatePrefs {}).unwrap();
+            let extracted = temp_dir.path().join("extracted");
+            extract_archive(
+                &archive,
+                &extracted,
+                &ExtractPrefs {
+                    strip_top_level_dir: false,
+                    output_mode: OutputModes::Manual,
+                },
+            )
+            .unwrap();
+
+            // Assert
+            let script = fs::metadata(extracted.join("dir/private/run.sh")).unwrap();
+            let private = fs::metadata(extracted.join("dir/private")).unwrap();
+            assert_that!((name, script.permissions().mode() & 0o777)).is_equal_to((name, 0o755));
+            assert_that!((name, script.modified().unwrap())).is_equal_to((name, file_time));
+            assert_that!((name, private.permissions().mode() & 0o777)).is_equal_to((name, 0o750));
+            assert_that!((name, private.modified().unwrap())).is_equal_to((name, dir_time));
+        }
     }
 
     #[test]

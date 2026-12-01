@@ -22,18 +22,31 @@ Code: `src/extract.rs`, `src/archive.rs`, `src/util/fs.rs`
 - Multi-part RAR: pass the first part (`x.part01.rar`); `unrar` finds the rest beside it.
 
 ## Extracting
-- zip, tar and 7z entries go through `safe_join`: empty, absolute or `..` paths fail the whole extract
-  with `unsafe ZIP|TAR|7z path '<p>': <reason>`. `.` parts are dropped. sevenz-rust joins names
-  unchecked, so sax builds the 7z path itself; an unnamed 7z directory entry is the root and is skipped.
-- RAR is handed to unrar (`extract_all_with_callback`), which does its own path checks.
-- zip and tar extract only directories and regular files. Symlinks, hard links and devices are skipped
-  silently.
-- Permissions: the entry's mode masked to `0o777` (no setuid/sticky); files without one get `0o644`.
-  Tar directory modes are applied last, deepest first, so a read-only directory still gets its
-  contents. Zip and 7z directories, and dirs without a mode, keep default permissions.
-- Existing files in the output are overwritten; existing directories are merged into.
-- RAR: the first file unrar fails on stops the extract with
-  `RAR could not extract '<file>' (unrar error code <n>)`.
+Every format writes through one `Sink` (`src/extract.rs`); the libraries only decode.
+- Paths: every entry name goes through `safe_join`: empty, absolute or `..` paths fail the whole
+  extract with `unsafe ZIP|TAR|7z|RAR path '<p>': <reason>`. `.` parts are dropped. sax builds each
+  path itself, also for 7z (sevenz-rust joins names unchecked) and RAR (entry by entry with
+  `extract_to`). An unnamed 7z directory entry is the root and is skipped.
+- Symlinks already in the output are never followed: a link where a directory goes is replaced by a
+  real directory, and anything non-directory where a file goes (link, hard link, file) is removed
+  before writing (`create_dir_no_follow`, `prepare_file_path` in `src/util/fs.rs`).
+- Only directories and regular files are extracted. Symlinks, hard links and devices are skipped
+  silently (RAR links: Unix mode `0o120000` or the Windows reparse-point attribute).
+- Disk space: free space on the output's file system is read once (`statvfs`); each file's declared
+  size is taken off it before writing, and when it runs out the extract fails with
+  `not enough space for '<p>': it needs <n> bytes, <m> are left`. A file holding more data than
+  declared (a zip bomb lying about its size) fails with `'<p>' holds more data than the <n> bytes
+  the archive declares for it` and is removed. On a compressing file system this can refuse an
+  archive that would have fit.
+- Modes: the entry's mode masked to `0o777` (no setuid/sticky); files without one get `0o644`. zip
+  and tar store one; 7z only with p7zip's Unix extension (attributes `0x8000`, mode in the high 16
+  bits), which sax writes. unrar restores RAR modes and times itself.
+- Times: modification times are restored. zip: the `UT` extended timestamp when present, else the
+  DOS time read as UTC.
+- Directory modes and times are applied last, deepest first, so a read-only directory still gets its
+  contents and writing into a directory doesn't undo its time.
+- Existing files in the output are replaced; existing directories are merged into.
+- RAR: the first file unrar fails on stops the extract with `RAR could not extract '<file>': <cause>`.
 
 ## Top-level stripping
 With `strip_top_level_dir: true` (default):
@@ -42,19 +55,23 @@ With `strip_top_level_dir: true` (default):
    are the result; otherwise the staging dir's contents are.
 3. Move the result into `<out>` (`move_dir_contents`): `rename` each entry, recursing into a directory
    that already exists there. A symlink where a directory goes is removed, never followed.
-4. Remove the staging dir, also when extraction failed; then apply the deferred tar directory modes.
+4. Remove the staging dir, also when extraction failed (if that fails too, the error says both);
+   then apply the deferred directory modes and times.
 - So extracting the same archive twice into one directory works and updates its files.
 
 ## Creating
 - tar formats: `tar::Builder` with `follow_symlinks(false)`, so symlinks are stored as links.
-- zip and 7z walk the tree themselves and store files and dirs with their Unix mode; any other entry
-  (a symlink, a socket) fails with `unsupported input type: <path>`.
+- zip and 7z walk the tree themselves and store files and dirs with their Unix mode and modification
+  time; any other entry (a symlink, a socket) fails with `unsupported input type: <path>`.
+- zip times: the DOS time (as UTC) plus the `UT` extended timestamp, which unzip, 7-Zip, libarchive
+  and sax read first, so times are right in every time zone.
+- 7z modes: p7zip's attributes (`0x8000` + Unix mode in the high 16 bits), so 7-Zip restores them too.
 - An input with no file name (`/`, `..`) fails with `input path has no file name: <path>`.
 - The archive is opened with `create_new`, so an existing file is never overwritten, even one that
   appeared after the CLI checked.
 - The archive itself is skipped when it lies inside an input directory (matched by device and inode),
   so `sax dir dir/out.tar` doesn't archive its own growing output.
-- If creating fails, the partly written archive is deleted.
+- If creating fails, the partly written archive is deleted; if that fails too, the error says both.
 
 ## Tests
 - Fixtures are embedded as bytes from `samples/` (one per format, plus `flatten-sample.tar` for stripping
