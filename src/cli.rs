@@ -74,7 +74,8 @@ pub enum AppError {
     },
     #[error(transparent)]
     Prompt(#[from] PromptError),
-    #[error(transparent)]
+    /// `{:#}` prints the whole context chain, so the cause isn't lost.
+    #[error("{0:#}")]
     Other(#[from] anyhow::Error),
 }
 
@@ -702,6 +703,70 @@ mod tests {
             inputs: vec![input, second_input],
             archive: out,
         });
+    }
+
+    #[test]
+    fn parse_action_should_return_err_when_first_path_does_not_exist() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let missing = temp_dir.path().join("missing.zip");
+
+        // Act
+        let actual = parse_action(vec![missing], &MockPrompt::new(), &Config::default());
+
+        // Assert
+        assert_that!(matches!(actual, Err(AppError::InvalidArgs(_)))).is_true();
+    }
+
+    #[test]
+    fn parse_action_should_return_err_when_prompted_archive_name_is_unsupported() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("input.txt");
+        File::create(&input).unwrap();
+        let out = temp_dir.path().join("out.txt");
+
+        let mut prompt = MockPrompt::new();
+        prompt.expect_path().once().returning({
+            let path = out.clone();
+            move |_| Ok(path.clone())
+        });
+
+        // Act
+        let actual = parse_action(vec![input], &prompt, &Config::default());
+
+        // Assert
+        assert_that!(matches!(
+            actual,
+            Err(AppError::UnsupportedArchiveName { path }) if path == out
+        ))
+        .is_true();
+    }
+
+    #[test]
+    fn parse_action_should_return_err_when_prompted_archive_already_exists() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("input.txt");
+        File::create(&input).unwrap();
+        let out = temp_dir.path().join("existing.zip");
+        File::create(&out).unwrap();
+
+        let mut prompt = MockPrompt::new();
+        prompt.expect_path().once().returning({
+            let path = out.clone();
+            move |_| Ok(path.clone())
+        });
+
+        // Act
+        let actual = parse_action(vec![input], &prompt, &Config::default());
+
+        // Assert
+        assert_that!(matches!(
+            actual,
+            Err(AppError::ArchiveAlreadyExists { path }) if path == out
+        ))
+        .is_true();
     }
 
     #[test]

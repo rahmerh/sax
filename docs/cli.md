@@ -51,7 +51,8 @@ The output directory depends on `extract_prefs.output_mode`:
 ## Config
 - File: `$XDG_CONFIG_HOME/sax/config.yaml` if that var is set and non-empty, else `~/.config/sax/config.yaml`.
 - Missing: written with defaults on the first run that has paths. Invalid YAML: error
-  `invalid config YAML in <path>`. Missing keys take their default.
+  `invalid config YAML in <path>: <cause>` (the cause names the key, value and line).
+  Missing keys take their default.
 
 ```yaml
 create_prefs: {}            # no options yet
