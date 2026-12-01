@@ -12,7 +12,7 @@ use crate::config::{Config, ExtractPrefs, OutputModes};
 use crate::extract::{ExtractError, extract_archive_with_progress};
 use crate::progress::TerminalProgress;
 use crate::util::fs::{archive_stem, is_archive};
-use crate::util::prompt::{Prompt, Prompter};
+use crate::util::prompt::{Prompt, PromptError, Prompter};
 
 struct HelpTemplate;
 
@@ -72,6 +72,8 @@ pub enum AppError {
         #[source]
         source: ArchiveError,
     },
+    #[error(transparent)]
+    Prompt(#[from] PromptError),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -198,7 +200,7 @@ fn parse_extract_action(
         }
         OutputModes::Prompt => {
             if paths.len() == 1 {
-                prompt.path("Where do you want to extract to?")
+                prompt.path("Where do you want to extract to?")?
             } else if paths.len() == 2 {
                 paths[1].clone()
             } else {
@@ -242,7 +244,7 @@ fn parse_create_action(paths: Vec<PathBuf>, prompt: &dyn Prompt) -> Result<Actio
     } else {
         (
             paths,
-            prompt.path("Where do you want to create the archive?"),
+            prompt.path("Where do you want to create the archive?")?,
         )
     };
 
@@ -358,6 +360,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_action_should_return_prompt_error_when_prompt_fails() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let archive = temp_dir.path().join("input.zip");
+        File::create(&archive).unwrap();
+
+        let mut prompt = MockPrompt::new();
+        prompt
+            .expect_path()
+            .times(1)
+            .returning(|question| Err(PromptError::not_a_terminal(question)));
+
+        // Act
+        let actual = parse_action(vec![archive], &prompt, &Config::default());
+
+        // Assert
+        let message = actual.unwrap_err().to_string();
+        assert_that!(message.as_str()).is_equal_to(
+            "could not ask 'Where do you want to extract to?': IO error: not a terminal; \
+             pass the path as an argument instead",
+        );
+    }
+
+    #[test]
     fn parse_action_should_prompt_for_out_dir_when_only_input_given_in_prompt_mode() {
         // Arrange
         let temp_dir = TempDir::new().unwrap();
@@ -366,10 +392,10 @@ mod tests {
 
         let expected_out = temp_dir.path().join("out/");
         let mut prompt = MockPrompt::new();
-        prompt
-            .expect_path()
-            .times(1)
-            .return_const(expected_out.clone());
+        prompt.expect_path().times(1).returning({
+            let path = expected_out.clone();
+            move |_| Ok(path.clone())
+        });
 
         let config = Config {
             extract_prefs: ExtractPrefs {
@@ -626,7 +652,10 @@ mod tests {
             .expect_path()
             .with(eq("Where do you want to create the archive?"))
             .once()
-            .return_const(out.clone());
+            .returning({
+                let path = out.clone();
+                move |_| Ok(path.clone())
+            });
 
         let config = Config::default();
 
@@ -658,7 +687,10 @@ mod tests {
             .expect_path()
             .with(eq("Where do you want to create the archive?"))
             .once()
-            .return_const(out.clone());
+            .returning({
+                let path = out.clone();
+                move |_| Ok(path.clone())
+            });
 
         let config = Config::default();
 

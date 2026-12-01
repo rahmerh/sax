@@ -44,6 +44,8 @@ The output directory depends on `extract_prefs.output_mode`:
 
 ## Prompts
 - `dialoguer` text input with the theme in `src/theme.rs` (cyan `➜`/`›`, red `✘`).
+- If it can't ask (no terminal, e.g. in a script), sax exits 1 with
+  `could not ask '<question>': <cause>; pass the path as an argument instead`.
 - Behind the `Prompt` trait so tests mock it (`MockPrompt`).
 
 ## Config
