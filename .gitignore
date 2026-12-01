@@ -5,3 +5,7 @@ target/
 
 cspell.json
 
+
+# Notes for local Claude sessions, not for the public repo
+INBOX.md
+BACKLOG.md
