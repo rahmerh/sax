@@ -17,6 +17,7 @@ update that file in the same commit. They describe sax as it is now, not its his
 
 - Rust, edition 2024. CLI and flags via `clap`, prompts via `dialoguer`.
 - One crate per format: `zip`, `tar`, `flate2`, `xz2`, `bzip2`, `zstd`, `sevenz-rust`, `unrar-ng`.
+- Format and lint: `cargo fmt` + `cargo clippy`, `shfmt -i 2` + `shellcheck`. Hooks in `.githooks` (`git config core.hooksPath .githooks`).
 - Tests: unit tests inside each module (`kernal` asserts, `mockall` for the prompt, `tempfile`).
 
 ## Rules
@@ -34,5 +35,5 @@ update that file in the same commit. They describe sax as it is now, not its his
 
 - Build: `cargo build`
 - Test: `cargo test --locked`
-- Check like CI: `cargo fmt -- --check && cargo clippy --locked -- -D warnings`
+- Check (format and lint, Rust and bash; the pre-commit hook runs it): `make check`, fix formatting with `make fmt`
 - Try it: `cargo run -- samples/sample.tar.gz /tmp/out` (`samples/` has one archive per format)
