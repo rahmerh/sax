@@ -7,7 +7,7 @@ use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use tar::EntryType;
 use thiserror::Error;
-use time::OffsetDateTime;
+use time::PrimitiveDateTime;
 use xz2::read::XzDecoder;
 use zip::extra_fields::ExtraField;
 use zstd::stream::read::Decoder as ZstdDecoder;
@@ -355,7 +355,8 @@ fn extract_zip(
 
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let out_path = sink.path(Path::new(entry.name()))?;
+        let name = entry.name()?.into_owned();
+        let out_path = sink.path(Path::new(&name))?;
         let meta = Meta {
             mode: entry.unix_mode(),
             modified: zip_modified(&entry),
@@ -364,7 +365,7 @@ fn extract_zip(
         if entry.is_dir() {
             sink.dir(&out_path, meta)?;
         } else if entry.is_file() {
-            sink.progress.set_message(entry.name().to_string());
+            sink.progress.set_message(name);
             let declared = entry.size();
             sink.file(&out_path, declared, &mut entry, meta)?;
         }
@@ -386,7 +387,9 @@ fn zip_modified<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Option<SystemTime
     }
 
     let dos = entry.last_modified()?;
-    OffsetDateTime::try_from(dos).ok().map(SystemTime::from)
+    PrimitiveDateTime::try_from(dos)
+        .ok()
+        .map(|utc| SystemTime::from(utc.assume_utc()))
 }
 
 fn zip_total_uncompressed_size<R: Read + io::Seek>(
@@ -1016,9 +1019,11 @@ mod tests {
 
         // Assert
         let actual = fs::read(out_dir.join("test.txt")).unwrap();
-        let digest = Sha1::digest(&actual);
-        assert_that!(format!("{digest:x}"))
-            .is_equal_to("4da7f88f69b44a3fdb705667019a65f4c6e058a3".to_owned());
+        let digest: String = Sha1::digest(&actual)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_that!(digest).is_equal_to("4da7f88f69b44a3fdb705667019a65f4c6e058a3".to_owned());
     }
 
     /// A tar holding `top/locked/` (mode 0o555) with `top/locked/file.txt` inside it.

@@ -10,7 +10,7 @@ use flate2::Compression as GzCompression;
 use flate2::write::GzEncoder;
 use sevenz_rust::{SevenZArchiveEntry, SevenZWriter};
 use thiserror::Error;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, PrimitiveDateTime};
 use xz2::write::XzEncoder;
 use zip::write::FullFileOptions;
 use zstd::stream::write::Encoder as ZstdEncoder;
@@ -212,7 +212,10 @@ fn append_zip_path(
     if let Ok(modified) = metadata.modified() {
         // DOS time has no zone (sax writes UTC), so also store the Unix time in the extended
         // timestamp field ("UT"), which unzip, 7-Zip, libarchive and sax read first.
-        if let Ok(dos) = zip::DateTime::try_from(OffsetDateTime::from(modified)) {
+        if let Ok(dos) = {
+            let utc = OffsetDateTime::from(modified);
+            zip::DateTime::try_from(PrimitiveDateTime::new(utc.date(), utc.time()))
+        } {
             options = options.last_modified_time(dos);
         }
 
@@ -223,7 +226,7 @@ fn append_zip_path(
         {
             let mut field = vec![ZIP_TIMESTAMP_HAS_MTIME];
             field.extend_from_slice(&seconds.to_le_bytes());
-            options.add_extra_data(ZIP_EXTENDED_TIMESTAMP, field, false)?;
+            options.add_extra_field(ZIP_EXTENDED_TIMESTAMP, field, false)?;
         }
     }
 
