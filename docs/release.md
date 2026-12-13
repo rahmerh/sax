@@ -12,10 +12,13 @@ Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/aur/`
   - `AUR_SSH_PRIVATE_KEY`: SSH key of the AUR account that maintains `sax` and `sax-git`.
 
 ## Versions
+- Scheme: `MAJOR.MINOR`, no patch. Major for breaking changes, minor for any other release, feature or fix.
+  Tags are the bare version, no `v` (`1.2`). Older tags (`v0.2.1` to `v1.1.0`) stay as they are.
 - The release tag is the only source of the version. The repo's `Cargo.toml` and `Cargo.lock` stay at
   `0.0.0`, so a local build reports `sax 0.0.0`.
-- `packaging/set-version.sh X.Y.Z` writes the version into `Cargo.toml` and sax's `Cargo.lock` entry, so
-  `--locked` builds still work. It rejects anything that isn't `X.Y.Z`. Used by the publish workflow and
+- `packaging/set-version.sh X.Y` writes the version into `Cargo.toml` and sax's `Cargo.lock` entry as
+  `X.Y.0` (Cargo needs three parts), so `--locked` builds still work. It also takes `X.Y.Z`, for the old
+  tags `sax-git` may still build from, and rejects anything else. Used by the publish workflow and
   both PKGBUILDs; never commit its result.
 
 ## CI (`.github/workflows/ci.yml`)
@@ -23,7 +26,8 @@ Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/aur/`
   `cargo test --locked`.
 
 ## Cutting a release (`.github/workflows/publish.yml`)
-1. `git tag vX.Y.Z` on a commit on `main`, then `git push origin vX.Y.Z`. Nothing to bump or commit first.
+1. `git tag X.Y` on a commit on `main`, then `git push origin X.Y`. Nothing to bump or commit first. The
+   workflow only runs for tags of that form.
 2. `verify` fails unless the tagged commit is on `main`, then sets the version and runs the tests.
 3. Then, in parallel:
    - `publish-crate`: sets the version, `cargo publish --locked --allow-dirty` (dirty because of the
@@ -37,8 +41,9 @@ Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/aur/`
 ## sax-git (`.github/workflows/publish-aur-git.yml`)
 - Runs on a push to `main` that changes `packaging/aur/sax-git/` or the workflow itself, or by hand
   (`workflow_dispatch`). Pushes that PKGBUILD to AUR `sax-git`.
-- `pkgver` is `<last tag>.r<commits since it>.g<short hash>` (from `git describe`), and `prepare()` sets
-  the build's version to the last tag.
+- `pkgver` is `<last tag>.r<commits since it>.g<short hash>` (from `git describe`, matching
+  both `X.Y` tags and the old `vX.Y.Z` ones, `v` dropped), and `prepare()` sets the build's version to
+  the last tag.
 
 ## Decisions
 - `pkgver` and `sha256sums` in the repo's PKGBUILDs are stale on purpose: CI fills them in when it

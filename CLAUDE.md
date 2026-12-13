@@ -26,7 +26,7 @@ update that file in the same commit. They describe sax as it is now, not its his
   (`src/util/fs.rs`).
 - Never overwrite an existing archive when creating one.
 - CI must stay green: `cargo fmt`, `cargo clippy -D warnings` and `cargo test`, all `--locked`. All work goes straight to `main` and CI runs after the push, so run them before pushing.
-- Never bump the version in `Cargo.toml`: it stays `0.0.0`, and a release is just a `vX.Y.Z` tag on `main` (`docs/release.md`).
+- Never bump the version in `Cargo.toml`: it stays `0.0.0`, and a release is just an `X.Y` tag on `main`, no `v` (`docs/release.md`).
 - README.md is the user-facing page (crates.io and the repo show it). Keep its format list and config
   section in line with `docs/`.
 

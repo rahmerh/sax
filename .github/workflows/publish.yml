@@ -3,7 +3,7 @@ name: Publish release
 on:
   push:
     tags:
-      - "v*.*.*"
+      - "[0-9]+.[0-9]+"
 
 permissions:
   contents: read
@@ -28,7 +28,7 @@ jobs:
           fi
 
       - name: Set version from tag
-        run: packaging/set-version.sh "${GITHUB_REF_NAME#v}"
+        run: packaging/set-version.sh "$GITHUB_REF_NAME"
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -46,7 +46,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set version from tag
-        run: packaging/set-version.sh "${GITHUB_REF_NAME#v}"
+        run: packaging/set-version.sh "$GITHUB_REF_NAME"
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -84,7 +84,7 @@ jobs:
 
       - name: Prepare stable package
         run: |
-          pkgver="${GITHUB_REF_NAME#v}"
+          pkgver="$GITHUB_REF_NAME"
           archive_url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
           curl -fsSL "$archive_url" -o release.tar.gz
           sha256="$(sha256sum release.tar.gz | cut -d ' ' -f1)"
