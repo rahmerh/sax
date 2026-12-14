@@ -36,4 +36,5 @@ update that file in the same commit. They describe sax as it is now, not its his
 - Build: `cargo build`
 - Test: `cargo test --locked`
 - Check (format and lint, Rust and bash; the pre-commit hook runs it): `make check`, fix formatting with `make fmt`
+- Test with the 90% line-coverage gate (needs `cargo-llvm-cov`): `make test`
 - Try it: `cargo run -- samples/sample.tar.gz /tmp/out` (`samples/` has one archive per format)
