@@ -18,4 +18,4 @@ sed -i "0,/^version = \".*\"/s//version = \"$version\"/" Cargo.toml
 sed -i "/^name = \"sax\"$/{n;s/^version = \".*\"/version = \"$version\"/}" Cargo.lock
 
 grep -q "^version = \"$version\"" Cargo.toml
-grep -A1 '^name = "sax"$' Cargo.lock | grep -q "^version = \"$version\""
+grep -q "^version = \"$version\"" < <(grep -A1 '^name = "sax"$' Cargo.lock)
