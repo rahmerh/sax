@@ -1,10 +1,10 @@
 # Release
 
-How CI checks `main` and how a tag becomes a release on crates.io and the AUR.
+When checks and tests run, and how a tag becomes a release on crates.io and the AUR.
 Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/aur/`
 
 ## Where it lives
-- Repo and CI: GitHub, `https://github.com/rahmerh/sax`, GitHub Actions on `ubuntu-latest`.
+- Repo: GitHub, `https://github.com/rahmerh/sax`. Publishing: GitHub Actions on `ubuntu-latest`.
 - All work happens on `main`; there are no release branches or pull requests.
 - Repo secrets the workflows need (GitHub repo settings → Secrets → Actions):
   - `CARGO_REGISTRY_TOKEN`: crates.io API token, scope publish-update for `sax`, with an expiry date.
@@ -21,9 +21,10 @@ Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/aur/`
   tags `sax-git` may still build from, and rejects anything else. Used by the publish workflow and
   both PKGBUILDs; never commit its result.
 
-## CI (`.github/workflows/ci.yml`)
-- Every push to `main` (or by hand): `cargo fmt -- --check`, `cargo clippy --locked -- -D warnings`,
-  `cargo test --locked`.
+## Checks and tests
+- No CI on pushes to `main`. `make check` (format and lint) runs in the pre-commit hook; run
+  `cargo test --locked` by hand before pushing.
+- A release runs the tests again in `verify`, and nothing is published if they fail.
 
 ## Cutting a release (`.github/workflows/publish.yml`)
 1. `git tag X.Y` on a commit on `main`, then `git push origin X.Y`. Nothing to bump or commit first. The
@@ -46,7 +47,7 @@ Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/aur/`
   the last tag.
 
 ## Decisions
-- `pkgver` and `sha256sums` in the repo's PKGBUILDs are stale on purpose: CI fills them in when it
-  publishes, so don't "fix" them by hand.
+- `pkgver` and `sha256sums` in the repo's PKGBUILDs are stale on purpose: the workflows fill them in when they
+  publish, so don't "fix" them by hand.
 - Version from the tag, not from `Cargo.toml`: a release is one `git tag`, with no bump commit to forget
   or get out of step.
