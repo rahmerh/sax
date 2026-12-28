@@ -9,6 +9,7 @@ mod cli;
 mod extract;
 mod prefs;
 mod progress;
+mod rar;
 mod theme;
 mod util;
 

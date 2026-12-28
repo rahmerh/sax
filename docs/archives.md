@@ -1,7 +1,7 @@
 # Archives
 
 Which formats sax knows, and how it extracts and creates each one.
-Code: `src/extract.rs`, `src/archive.rs`, `src/util/fs.rs`
+Code: `src/extract.rs`, `src/rar.rs`, `src/archive.rs`, `src/util/fs.rs`
 
 ## Formats
 
@@ -31,7 +31,10 @@ Every format writes through one `Sink` (`src/extract.rs`); the libraries only de
   real directory, and anything non-directory where a file goes (link, hard link, file) is removed
   before writing (`create_dir_no_follow`, `prepare_file_path` in `src/util/fs.rs`).
 - Only directories and regular files are extracted. Symlinks, hard links and devices are skipped
-  silently (RAR links: Unix mode `0o120000` or the Windows reparse-point attribute).
+  silently. zip and 7z: by the file type in the Unix mode. RAR: Unix mode `0o120000`, the Windows
+  reparse-point attribute, or the link field in the header. unrar-ng doesn't expose that field, so
+  `src/rar.rs` lists the archive with unrar's own functions first. unrar must never see a hard link: it
+  looks for the target in the current directory and changes that file's mode.
 - Disk space: free space on the output's file system is read once (`statvfs`); each file's declared
   size is taken off it before writing, and when it runs out the extract fails with
   `not enough space for '<p>': it needs <n> bytes, <m> are left`. A file holding more data than
@@ -40,7 +43,8 @@ Every format writes through one `Sink` (`src/extract.rs`); the libraries only de
   archive that would have fit.
 - Modes: the entry's mode masked to `0o777` (no setuid/sticky); files without one get `0o644`. zip
   and tar store one; 7z only with p7zip's Unix extension (attributes `0x8000`, mode in the high 16
-  bits), which sax writes. unrar restores RAR modes and times itself.
+  bits), which sax writes. unrar restores RAR modes and times itself; sax masks
+  the mode afterwards.
 - Times: modification times are restored. zip: the `UT` extended timestamp when present, else the
   DOS time read as UTC.
 - Directory modes and times are applied last, deepest first, so a read-only directory still gets its

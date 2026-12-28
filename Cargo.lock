@@ -969,6 +969,7 @@ dependencies = [
  "thiserror",
  "time",
  "unrar-ng",
+ "unrar-ng-sys",
  "xz2",
  "zip",
  "zstd",

@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +16,7 @@ use zstd::stream::read::Decoder as ZstdDecoder;
 use crate::archive::SEVEN_Z_UNIX_EXTENSION;
 use crate::prefs::ExtractPrefs;
 use crate::progress::{NoProgress, ProgressRead, ProgressReporter};
+use crate::rar;
 use crate::util::fs::{
     ArchiveType, DetectArchiveTypeError, IoResultExt, PathIoError, UnsafePathError,
     available_space, create_dir_no_follow, detect_archive_type, move_dir_contents,
@@ -175,6 +177,16 @@ fn extract_via_staging(
     })?;
 
     Ok((dirs, stripped))
+}
+
+/// File-type bits of a Unix mode, and the values for a regular file and a symlink.
+const UNIX_TYPE_MASK: u32 = 0o170000;
+const UNIX_REGULAR: u32 = 0o100000;
+const UNIX_SYMLINK: u32 = 0o120000;
+
+/// False when a Unix mode says link, device, fifo or socket. Without type bits it is a file.
+fn is_regular_mode(mode: u32) -> bool {
+    matches!(mode & UNIX_TYPE_MASK, 0 | UNIX_REGULAR)
 }
 
 /// Mode and modification time an archive stores for an entry, when it stores them.
@@ -364,7 +376,7 @@ fn extract_zip(
 
         if entry.is_dir() {
             sink.dir(&out_path, meta)?;
-        } else if entry.is_file() {
+        } else if is_zip_file(&entry) {
             sink.progress.set_message(name);
             let declared = entry.size();
             sink.file(&out_path, declared, &mut entry, meta)?;
@@ -372,6 +384,11 @@ fn extract_zip(
     }
 
     Ok(sink.dirs)
+}
+
+/// True for a regular file; the zip crate also calls devices and fifos files.
+fn is_zip_file<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> bool {
+    entry.is_file() && entry.unix_mode().is_none_or(is_regular_mode)
 }
 
 /// The entry's modification time: the Unix timestamp extra field when present, else the DOS
@@ -400,7 +417,7 @@ fn zip_total_uncompressed_size<R: Read + io::Seek>(
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
 
-        if entry.is_file() {
+        if is_zip_file(&entry) {
             total = total.saturating_add(entry.size());
         }
     }
@@ -481,6 +498,10 @@ fn extract_7z(
 
             if entry.is_directory() {
                 sink.dir(&dest, meta)
+            } else if !meta.mode.is_none_or(is_regular_mode) {
+                // Entries share one compressed stream: read past this one to reach the next.
+                io::copy(reader, &mut io::sink())?;
+                Ok(())
             } else {
                 sink.progress.set_message(entry.name().to_string());
                 sink.file(&dest, entry.size(), reader, meta)
@@ -502,11 +523,18 @@ fn extract_7z(
     }
 }
 
-/// Unix file-type bits in a RAR entry's attributes, and the value meaning "symlink".
-const RAR_UNIX_TYPE_MASK: u32 = 0o170000;
-const RAR_UNIX_SYMLINK: u32 = 0o120000;
 /// Windows attribute for a reparse point (how RAR made on Windows marks links).
 const RAR_WINDOWS_REPARSE_POINT: u32 = 0x400;
+
+/// True when a RAR entry's attributes, a Unix mode or Windows attributes, mean a link.
+fn is_rar_link(attributes: u32) -> bool {
+    match attributes & UNIX_TYPE_MASK {
+        UNIX_SYMLINK => true,
+        // In a Unix mode the reparse-point bit is setgid.
+        UNIX_REGULAR => false,
+        _ => attributes & RAR_WINDOWS_REPARSE_POINT != 0,
+    }
+}
 
 fn extract_rar(
     path: &Path,
@@ -516,15 +544,14 @@ fn extract_rar(
     progress.start("Extracting", None);
     let mut sink = Sink::new(out, "RAR", progress)?;
     let mut archive = unrar_ng::Archive::new(path).open_for_processing()?;
+    let links = rar::link_names(path)?;
 
     // Entry by entry, so sax picks each destination itself instead of trusting unrar's paths.
     while let Some(header) = archive.read_header()? {
         let entry = header.entry();
         let name = entry.filename.clone();
-        let is_link = entry.file_attr & RAR_UNIX_TYPE_MASK == RAR_UNIX_SYMLINK
-            || entry.file_attr & RAR_WINDOWS_REPARSE_POINT != 0;
 
-        if is_link {
+        if links.contains(&name) || is_rar_link(entry.file_attr) {
             archive = header.skip()?;
             continue;
         }
@@ -542,10 +569,15 @@ fn extract_rar(
         prepare_file_path(&sink.root, &dest).at(&dest)?;
         sink.progress.set_message(name.display().to_string());
 
-        // unrar writes the file and restores its own time and mode.
+        // unrar writes the file and restores its own time and mode, setuid bits included.
         archive = header
             .extract_to(&dest)
             .map_err(|source| ExtractError::RarEntry { path: name, source })?;
+        if let Ok(metadata) = fs::symlink_metadata(&dest)
+            && metadata.is_file()
+        {
+            set_permissions(&dest, metadata.mode()).at(&dest)?;
+        }
         sink.progress.inc(size);
     }
 
@@ -587,7 +619,7 @@ mod tests {
         assert_that!(actual).is_ok();
         assert_that!(&path).is_file_with_content("file contents");
         let metadata = fs::metadata(&path).unwrap();
-        assert_that!(metadata.permissions().mode() & 0o777).is_equal_to(0o755);
+        assert_that!(metadata.permissions().mode() & 0o7777).is_equal_to(0o755);
         assert_that!(metadata.modified().unwrap()).is_equal_to(modified);
         assert_that!(progress.bytes).is_equal_to(13);
     }
@@ -1047,8 +1079,8 @@ mod tests {
         builder.finish().unwrap();
     }
 
-    fn dir_mode(path: &Path) -> u32 {
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
     fn staging_dirs(out: &Path) -> Vec<PathBuf> {
@@ -1086,7 +1118,7 @@ mod tests {
             // Assert
             assert_that!(actual).is_ok();
             assert_that!(locked.join("file.txt")).is_file_with_content("hello");
-            assert_that!(dir_mode(&locked)).is_equal_to(0o555);
+            assert_that!(mode(&locked)).is_equal_to(0o555);
 
             // TempDir can't clean up a read-only dir.
             set_permissions(&locked, 0o755).unwrap();
@@ -1140,6 +1172,461 @@ mod tests {
         assert_that!(actual).is_err();
         assert_that!(staging_dirs(&out_dir)).is_empty();
         assert_that!(dir.path().join("escape.txt").exists()).is_false();
+    }
+
+    #[test]
+    fn extracting_a_file_drops_its_setuid_setgid_and_sticky_bits() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let mut progress = NoProgress;
+        let mut sink = Sink::new(temp_dir.path(), "TEST", &mut progress).unwrap();
+        let path = temp_dir.path().join("run.sh");
+        let meta = Meta {
+            mode: Some(0o7755),
+            modified: None,
+        };
+
+        // Act
+        sink.file(&path, 3, &mut io::Cursor::new("foo"), meta)
+            .unwrap();
+
+        // Assert
+        assert_that!(mode(&path)).is_equal_to(0o755);
+    }
+
+    #[test]
+    fn extracting_a_file_without_a_stored_mode_gives_it_0o644() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let mut progress = NoProgress;
+        let mut sink = Sink::new(temp_dir.path(), "TEST", &mut progress).unwrap();
+        let path = temp_dir.path().join("file.txt");
+
+        // Act
+        sink.file(&path, 3, &mut io::Cursor::new("foo"), Meta::default())
+            .unwrap();
+
+        // Assert
+        assert_that!(mode(&path)).is_equal_to(0o644);
+    }
+
+    #[test]
+    fn extracting_a_directory_drops_its_setuid_setgid_and_sticky_bits() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.tar");
+        let mut builder = tar::Builder::new(File::create(&archive_path).unwrap());
+        append_tar_entry(&mut builder, "shared/", EntryType::Directory, 0o7777, "");
+        builder.finish().unwrap();
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        assert_that!(mode(&out_dir.join("shared"))).is_equal_to(0o777);
+    }
+
+    #[test]
+    fn extracting_a_tar_skips_symlinks_hard_links_and_devices() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.tar");
+        let mut builder = tar::Builder::new(File::create(&archive_path).unwrap());
+        for (name, kind) in [
+            ("symlink", EntryType::Symlink),
+            ("hard-link", EntryType::Link),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            builder.append_link(&mut header, name, "file.txt").unwrap();
+        }
+        append_tar_entry(&mut builder, "fifo", EntryType::Fifo, 0o644, "");
+        append_tar_entry(&mut builder, "device", EntryType::Char, 0o644, "");
+        append_tar_entry(&mut builder, "file.txt", EntryType::Regular, 0o644, "foo");
+        builder.finish().unwrap();
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        assert_only_file_txt_was_extracted(&out_dir);
+    }
+
+    #[test]
+    fn extracting_a_zip_skips_symlinks_and_devices() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.zip");
+        create_zip(
+            &archive_path,
+            &[("link", "file.txt"), ("fifo", ""), ("file.txt", "foo")],
+        );
+        set_zip_mode(&archive_path, 0, 0o120777);
+        set_zip_mode(&archive_path, 1, 0o010644);
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        assert_only_file_txt_was_extracted(&out_dir);
+    }
+
+    #[test]
+    fn extracting_a_7z_skips_symlinks_and_devices() {
+        // Arrange: one solid block, so skipping an entry must still read past its data.
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.7z");
+        let mut writer = sevenz_rust::SevenZWriter::create(&archive_path).unwrap();
+        let entries = [
+            ("link", 0o120777),
+            ("fifo", 0o010644),
+            ("file.txt", 0o100644),
+        ]
+        .map(|(name, mode)| {
+            let mut entry = sevenz_rust::SevenZArchiveEntry::new();
+            entry.name = name.to_string();
+            entry.has_stream = true;
+            entry.has_windows_attributes = true;
+            entry.windows_attributes = (mode << 16) | 0x8020;
+            entry
+        });
+        let contents = ["file.txt", "-", "foo"].map(|text| text.as_bytes().into());
+        writer
+            .push_archive_entries(
+                entries.to_vec(),
+                sevenz_rust::SeqReader::new(Vec::<sevenz_rust::SourceReader<&[u8]>>::from(
+                    contents,
+                )),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        assert_only_file_txt_was_extracted(&out_dir);
+    }
+
+    #[test]
+    fn extracting_a_rar_skips_symlinks() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.rar");
+        create_rar(
+            &archive_path,
+            &[
+                rar_link("link", 0o120777, RAR_REDIR_SYMLINK, "file.txt"),
+                rar_file("file.txt", 0o100644, "foo"),
+            ],
+        );
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        assert_only_file_txt_was_extracted(&out_dir);
+    }
+
+    #[test]
+    fn extracting_a_rar_skips_hard_links() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.rar");
+        create_rar(
+            &archive_path,
+            &[
+                rar_file("file.txt", 0o100644, "foo"),
+                rar_link("hard-link", 0o100644, RAR_REDIR_HARD_LINK, "file.txt"),
+            ],
+        );
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        assert_only_file_txt_was_extracted(&out_dir);
+    }
+
+    #[test]
+    fn extracting_a_rar_leaves_a_hard_links_target_outside_the_output_alone() {
+        // Arrange: in the current directory, where unrar would look for the target by default.
+        let dir = TempDir::new_in(".").unwrap();
+        let outside = dir.path().join("private.txt");
+        fs::write(&outside, "secret").unwrap();
+        set_permissions(&outside, 0o600).unwrap();
+        let archive_path = dir.path().join("a.rar");
+        let folder = dir.path().file_name().unwrap().to_str().unwrap();
+        let target = format!("{folder}/private.txt");
+        create_rar(
+            &archive_path,
+            &[rar_link("stolen", 0o100777, RAR_REDIR_HARD_LINK, &target)],
+        );
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        assert_that!(out_dir.join("stolen")).does_not_exist();
+        assert_that!(mode(&outside)).is_equal_to(0o600);
+    }
+
+    #[test]
+    fn extracting_a_rar_drops_setuid_setgid_and_sticky_bits() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.rar");
+        create_rar(&archive_path, &[rar_file("run.sh", 0o104755, "foo")]);
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        assert_that!(mode(&out_dir.join("run.sh"))).is_equal_to(0o755);
+    }
+
+    #[test]
+    fn a_rar_entry_with_a_unix_symlink_mode_is_a_link() {
+        // Act
+        let actual = is_rar_link(0o120777);
+
+        // Assert
+        assert_that!(actual).is_true();
+    }
+
+    #[test]
+    fn a_rar_entry_with_the_windows_reparse_point_attribute_is_a_link() {
+        // Act
+        let actual = is_rar_link(0x420);
+
+        // Assert
+        assert_that!(actual).is_true();
+    }
+
+    #[test]
+    fn a_setgid_file_in_a_rar_is_not_a_link() {
+        // Act
+        let actual = is_rar_link(0o102755);
+
+        // Assert
+        assert_that!(actual).is_false();
+    }
+
+    #[test]
+    fn a_regular_file_in_a_rar_is_not_a_link() {
+        // Act
+        let actual = is_rar_link(0o100644);
+
+        // Assert
+        assert_that!(actual).is_false();
+    }
+
+    #[test]
+    fn extracting_a_tar_fails_on_a_path_that_climbs_out_of_the_output() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("evil.tar");
+        create_tar_with_raw_name(&archive_path, "../escape.txt");
+
+        // Act
+        let actual = extract_archive(&archive_path, &dir.path().join("out"), &KEEP_TOP_LEVEL);
+
+        // Assert
+        assert_that!(actual.unwrap_err().to_string().as_str())
+            .is_equal_to("unsafe TAR path '../escape.txt': path traversal ('..') is not allowed");
+        assert_that!(dir.path().join("escape.txt")).does_not_exist();
+    }
+
+    #[test]
+    fn extracting_a_tar_fails_on_an_absolute_path() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("evil.tar");
+        let target = dir.path().join("escape.txt");
+        create_tar_with_raw_name(&archive_path, target.to_str().unwrap());
+
+        // Act
+        let actual = extract_archive(&archive_path, &dir.path().join("out"), &KEEP_TOP_LEVEL);
+
+        // Assert
+        let expected = format!(
+            "unsafe TAR path '{}': absolute paths are not allowed",
+            target.display()
+        );
+        assert_that!(actual.unwrap_err().to_string()).is_equal_to(expected);
+        assert_that!(&target).does_not_exist();
+    }
+
+    #[test]
+    fn extracting_a_zip_fails_on_a_path_that_climbs_out_of_the_output() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("evil.zip");
+        create_zip(&archive_path, &[("../escape.txt", "pwned")]);
+
+        // Act
+        let actual = extract_archive(&archive_path, &dir.path().join("out"), &KEEP_TOP_LEVEL);
+
+        // Assert
+        assert_that!(actual.unwrap_err().to_string().as_str())
+            .is_equal_to("unsafe ZIP path '../escape.txt': path traversal ('..') is not allowed");
+        assert_that!(dir.path().join("escape.txt")).does_not_exist();
+    }
+
+    #[test]
+    fn extracting_a_zip_fails_on_an_absolute_path() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("evil.zip");
+        let target = dir.path().join("escape.txt");
+        create_zip(&archive_path, &[(target.to_str().unwrap(), "pwned")]);
+
+        // Act
+        let actual = extract_archive(&archive_path, &dir.path().join("out"), &KEEP_TOP_LEVEL);
+
+        // Assert
+        let expected = format!(
+            "unsafe ZIP path '{}': absolute paths are not allowed",
+            target.display()
+        );
+        assert_that!(actual.unwrap_err().to_string()).is_equal_to(expected);
+        assert_that!(&target).does_not_exist();
+    }
+
+    const KEEP_TOP_LEVEL: ExtractPrefs = ExtractPrefs {
+        strip_top_level_dir: false,
+        output_mode: OutputModes::Manual,
+    };
+
+    fn assert_only_file_txt_was_extracted(out: &Path) {
+        // The directory listing also shows dangling links, which exists() would miss.
+        let names: Vec<_> = fs::read_dir(out)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_that!(names).is_equal_to(vec!["file.txt".into()]);
+        assert_that!(out.join("file.txt")).is_file_with_content("foo");
+    }
+
+    fn append_tar_entry(
+        builder: &mut tar::Builder<File>,
+        name: &str,
+        kind: EntryType,
+        mode: u32,
+        content: &str,
+    ) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(mode);
+        header.set_size(content.len() as u64);
+        builder
+            .append_data(&mut header, name, content.as_bytes())
+            .unwrap();
+    }
+
+    /// Writes the name's bytes straight into the header: the tar crate refuses unsafe names.
+    fn create_tar_with_raw_name(path: &Path, name: &str) {
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_mode(0o644);
+        header.set_size(5);
+        header.set_cksum();
+        let mut builder = tar::Builder::new(File::create(path).unwrap());
+        builder.append(&header, &b"pwned"[..]).unwrap();
+        builder.finish().unwrap();
+    }
+
+    /// Overwrites the Unix mode, file type included, of the zip's entry number `index`.
+    fn set_zip_mode(path: &Path, index: usize, mode: u32) {
+        let mut bytes = fs::read(path).unwrap();
+        let (entry, _) = bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, window)| window == b"PK\x01\x02")
+            .nth(index)
+            .unwrap();
+        // The external attributes, with the mode in the high 16 bits.
+        bytes[entry + 38..entry + 42].copy_from_slice(&(mode << 16).to_le_bytes());
+        fs::write(path, bytes).unwrap();
+    }
+
+    const RAR_REDIR_SYMLINK: u32 = 1;
+    const RAR_REDIR_HARD_LINK: u32 = 4;
+
+    /// A number the way RAR 5 stores it: 7 bits per byte, lowest first.
+    fn rar_number(mut value: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        while value > 0x7F {
+            out.push((value & 0x7F) as u8 | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+        out
+    }
+
+    /// Length and bytes.
+    fn rar_field(bytes: &[u8]) -> Vec<u8> {
+        [rar_number(bytes.len() as u32), bytes.to_vec()].concat()
+    }
+
+    fn rar_header(body: &[u8]) -> Vec<u8> {
+        let sized = rar_field(body);
+        let mut crc = flate2::Crc::new();
+        crc.update(&sized);
+        [crc.sum().to_le_bytes().to_vec(), sized].concat()
+    }
+
+    fn rar_file(name: &str, mode: u32, content: &str) -> Vec<u8> {
+        rar_entry(name, mode, &[], content)
+    }
+
+    fn rar_link(name: &str, mode: u32, redirection: u32, target: &str) -> Vec<u8> {
+        let record = [
+            vec![5],
+            rar_number(redirection),
+            vec![0],
+            rar_field(target.as_bytes()),
+        ];
+        rar_entry(name, mode, &rar_field(&record.concat()), "")
+    }
+
+    fn rar_entry(name: &str, mode: u32, extra: &[u8], content: &str) -> Vec<u8> {
+        let size = rar_number(content.len() as u32);
+        let header = rar_header(
+            &[
+                vec![2, 3], // a file header, with an extra area and data
+                rar_number(extra.len() as u32),
+                size.clone(),
+                vec![0], // no time or checksum
+                size,
+                rar_number(mode),
+                vec![0, 1], // stored uncompressed, made on Unix
+                rar_field(name.as_bytes()),
+                extra.to_vec(),
+            ]
+            .concat(),
+        );
+        [header, content.as_bytes().to_vec()].concat()
+    }
+
+    /// A minimal RAR 5 archive: nothing but WinRAR's own tool can write one.
+    fn create_rar(path: &Path, entries: &[Vec<u8>]) {
+        let archive = [
+            b"Rar!\x1A\x07\x01\x00".to_vec(),
+            rar_header(&[1, 0, 0]),
+            entries.concat(),
+            rar_header(&[5, 0, 0]),
+        ];
+        fs::write(path, archive.concat()).unwrap();
     }
 
     fn create_zip(path: &Path, entries: &[(&str, &str)]) {
