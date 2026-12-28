@@ -50,6 +50,9 @@ Every format writes through one `Sink` (`src/extract.rs`); the libraries only de
 - Directory modes and times are applied last, deepest first, so a read-only directory still gets its
   contents and writing into a directory doesn't undo its time.
 - Existing files in the output are replaced; existing directories are merged into.
+- RAR can store a file as a copy of an earlier one (`rar a -oi`). sax writes it itself from the file it
+  just extracted, with the entry's own mode and time. If that file isn't there it fails with
+  `RAR could not extract '<file>': it is a copy of '<original>', which was not extracted`.
 - RAR: the first file unrar fails on stops the extract with `RAR could not extract '<file>': <cause>`.
 
 ## Top-level stripping

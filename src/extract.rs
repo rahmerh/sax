@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
@@ -16,7 +17,7 @@ use zstd::stream::read::Decoder as ZstdDecoder;
 use crate::archive::SEVEN_Z_UNIX_EXTENSION;
 use crate::prefs::ExtractPrefs;
 use crate::progress::{NoProgress, ProgressRead, ProgressReporter};
-use crate::rar;
+use crate::rar::{self, Redirect};
 use crate::util::fs::{
     ArchiveType, DetectArchiveTypeError, IoResultExt, PathIoError, UnsafePathError,
     available_space, create_dir_no_follow, detect_archive_type, move_dir_contents,
@@ -78,6 +79,10 @@ pub enum ExtractError {
         #[source]
         source: unrar_ng::error::UnrarError,
     },
+    #[error(
+        "RAR could not extract '{path}': it is a copy of '{original}', which was not extracted"
+    )]
+    MissingRarOriginal { path: PathBuf, original: PathBuf },
     #[error(transparent)]
     PathIo(#[from] PathIoError),
     #[error("I/O error: {0}")]
@@ -544,14 +549,17 @@ fn extract_rar(
     progress.start("Extracting", None);
     let mut sink = Sink::new(out, "RAR", progress)?;
     let mut archive = unrar_ng::Archive::new(path).open_for_processing()?;
-    let links = rar::link_names(path)?;
+    let redirects = rar::redirects(path)?;
+    let mut extracted = HashSet::new();
 
     // Entry by entry, so sax picks each destination itself instead of trusting unrar's paths.
     while let Some(header) = archive.read_header()? {
         let entry = header.entry();
         let name = entry.filename.clone();
 
-        if links.contains(&name) || is_rar_link(entry.file_attr) {
+        let redirect = redirects.get(&name);
+
+        if redirect == Some(&Redirect::Link) || is_rar_link(entry.file_attr) {
             archive = header.skip()?;
             continue;
         }
@@ -560,6 +568,34 @@ fn extract_rar(
 
         if entry.is_directory() {
             sink.dir(&dest, Meta::default())?;
+            archive = header.skip()?;
+            continue;
+        }
+
+        if let Some(Redirect::Copy {
+            original,
+            mode,
+            modified,
+        }) = redirect
+        {
+            let source = sink.path(original)?;
+            // Only a file from this archive: another one may be a link to outside the output.
+            if !extracted.contains(&source) {
+                return Err(ExtractError::MissingRarOriginal {
+                    path: name,
+                    original: original.clone(),
+                });
+            }
+
+            let meta = Meta {
+                mode: *mode,
+                modified: *modified,
+            };
+            let mut contents = File::open(&source).at(&source)?;
+            let size = contents.metadata().at(&source)?.len();
+            sink.progress.set_message(name.display().to_string());
+            sink.file(&dest, size, &mut contents, meta)?;
+            extracted.insert(dest);
             archive = header.skip()?;
             continue;
         }
@@ -579,6 +615,7 @@ fn extract_rar(
             set_permissions(&dest, metadata.mode()).at(&dest)?;
         }
         sink.progress.inc(size);
+        extracted.insert(dest);
     }
 
     Ok(sink.dirs)
@@ -1508,6 +1545,83 @@ mod tests {
     }
 
     #[test]
+    fn a_rar_file_stored_as_a_copy_gets_the_contents_of_the_original_and_its_own_mode() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.rar");
+        create_rar(
+            &archive_path,
+            &[
+                rar_file("dir/one.txt", 0o100644, "foo"),
+                rar_link("two.txt", 0o104755, RAR_REDIR_FILE_COPY, "dir/one.txt"),
+            ],
+        );
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        assert_that!(out_dir.join("dir/one.txt")).is_file_with_content("foo");
+        assert_that!(out_dir.join("two.txt")).is_file_with_content("foo");
+        assert_that!(mode(&out_dir.join("two.txt"))).is_equal_to(0o755);
+    }
+
+    #[test]
+    fn a_rar_copy_of_a_file_outside_the_output_fails_as_an_unsafe_path() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("private.txt"), "secret").unwrap();
+        let archive_path = dir.path().join("a.rar");
+        create_rar(
+            &archive_path,
+            &[rar_link(
+                "stolen",
+                0o100644,
+                RAR_REDIR_FILE_COPY,
+                "../private.txt",
+            )],
+        );
+        let out_dir = dir.path().join("out");
+
+        // Act
+        let actual = extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL);
+
+        // Assert
+        assert_that!(actual.unwrap_err().to_string().as_str())
+            .is_equal_to("unsafe RAR path '../private.txt': path traversal ('..') is not allowed");
+        assert_that!(out_dir.join("stolen")).does_not_exist();
+    }
+
+    #[test]
+    fn a_rar_copy_of_a_file_the_archive_did_not_extract_fails_even_when_the_output_has_one() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.rar");
+        create_rar(
+            &archive_path,
+            &[rar_link(
+                "two.txt",
+                0o100644,
+                RAR_REDIR_FILE_COPY,
+                "one.txt",
+            )],
+        );
+        let out_dir = dir.path().join("out");
+        fs::create_dir(&out_dir).unwrap();
+        fs::write(out_dir.join("one.txt"), "already here").unwrap();
+
+        // Act
+        let actual = extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL);
+
+        // Assert
+        assert_that!(actual.unwrap_err().to_string().as_str()).is_equal_to(
+            "RAR could not extract 'two.txt': it is a copy of 'one.txt', which was not extracted",
+        );
+        assert_that!(out_dir.join("two.txt")).does_not_exist();
+    }
+
+    #[test]
     fn extracting_a_rar_drops_setuid_setgid_and_sticky_bits() {
         // Arrange
         let dir = TempDir::new().unwrap();
@@ -1689,6 +1803,7 @@ mod tests {
 
     const RAR_REDIR_SYMLINK: u32 = 1;
     const RAR_REDIR_HARD_LINK: u32 = 4;
+    const RAR_REDIR_FILE_COPY: u32 = 5;
 
     /// A number the way RAR 5 stores it: 7 bits per byte, lowest first.
     fn rar_number(mut value: u32) -> Vec<u8> {
