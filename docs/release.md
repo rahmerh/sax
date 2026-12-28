@@ -1,7 +1,7 @@
 # Release
 
 When checks and tests run, and how a tag becomes a release on crates.io and the AUR.
-Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/aur/`
+Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/publish-aur.sh`, `packaging/aur/`
 
 ## Where it lives
 - Repo: GitHub, `https://github.com/rahmerh/sax`. Publishing: GitHub Actions on `ubuntu-latest`.
@@ -37,14 +37,20 @@ Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/aur/`
    - `publish-crate`: sets the version, `cargo publish --locked --allow-dirty` (dirty because of the
      version write).
    - `publish-aur`: pushes `packaging/aur/sax/PKGBUILD` to AUR `sax` with `pkgver` and `sha256sums` filled
-     in from GitHub's tag tarball. Its `prepare()` runs `set-version.sh "$pkgver"`. `.SRCINFO` is made in an
-     `archlinux:base-devel` container.
+     in from GitHub's tag tarball. Its `prepare()` runs `set-version.sh "$pkgver"`.
 - A version can be published to crates.io only once. If `publish-crate` fails, fix the cause and re-run
   that job (`gh run rerun <id> --failed`) instead of re-tagging.
 
+## Publishing to the AUR (`packaging/publish-aur.sh`)
+- Both workflows work out the `pkgver` (and for `sax` the checksum), then call this script for the rest:
+  SSH setup, cloning the AUR repo, filling in the PKGBUILD, making `.SRCINFO` in an
+  `archlinux:base-devel` container, and pushing when something changed.
+- The SSH key comes in through the environment and is never printed.
+- It writes to `~/.ssh`, so it is only for the GitHub runner, not for a local machine.
+
 ## sax-git (`.github/workflows/publish-aur-git.yml`)
-- Runs on a push to `main` that changes `packaging/aur/sax-git/` or the workflow itself, or by hand
-  (`workflow_dispatch`). Pushes that PKGBUILD to AUR `sax-git`.
+- Runs on a push to `main` that changes `packaging/aur/sax-git/`, `packaging/publish-aur.sh` or the workflow
+  itself, or by hand (`workflow_dispatch`). Pushes that PKGBUILD to AUR `sax-git`.
 - `pkgver` is `<last tag>.r<commits since it>.g<short hash>` (from `git describe`, matching
   both `X.Y` tags and the old `vX.Y.Z` ones, `v` dropped), and `prepare()` sets the build's version to
   the last tag.
