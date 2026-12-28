@@ -80,5 +80,9 @@ With `--strip` (default; `--no-strip` turns it off):
 - If creating fails, the partly written archive is deleted; if that fails too, the error says both.
 
 ## Tests
-- Fixtures are embedded as bytes from `samples/` (one per format, plus `flatten-sample.tar` for stripping
-  and a two-part RAR).
+- Every file in `samples/` is embedded as bytes and extracted by a test in `src/extract.rs`. They were
+  made with other tools, so a mistake sax makes both writing and reading still shows: one archive per
+  suffix with the same small tree, `flatten-sample.tar` for stripping, and a two-part RAR.
+- What other tools read from a created archive (the zip `UT` field, the 7z attributes) is compared with
+  literal values, not with sax's own constants.
+- No free tool writes RAR, so the link and mode tests build small RAR 5 archives by hand (`create_rar`).

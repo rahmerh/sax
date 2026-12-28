@@ -382,7 +382,9 @@ fn input_name(path: &Path) -> Result<PathBuf, ArchiveError> {
 #[cfg(test)]
 mod tests {
     use crate::progress::RecordingProgress;
+    use crate::util::fs::set_permissions;
     use kernal::prelude::*;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     use crate::{
@@ -650,63 +652,147 @@ mod tests {
         }
     }
 
+    const CREATABLE: [&str; 7] = [
+        "out.zip",
+        "out.tar",
+        "out.tar.gz",
+        "out.tar.xz",
+        "out.tar.bz2",
+        "out.tar.zst",
+        "out.7z",
+    ];
+
+    fn extract_unstripped(archive: &Path, out: &Path) {
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: false,
+            output_mode: OutputModes::Manual,
+        };
+        extract_archive(archive, out, &prefs).unwrap();
+    }
+
     #[test]
-    fn created_archives_should_keep_modes_and_modification_times() {
-        use std::time::{Duration, UNIX_EPOCH};
+    fn created_archives_keep_file_and_directory_modes() {
+        for name in CREATABLE {
+            // Arrange
+            let temp_dir = TempDir::new().unwrap();
+            let private = temp_dir.path().join("private");
+            fs::create_dir(&private).unwrap();
+            fs::write(private.join("run.sh"), "#!/bin/sh").unwrap();
+            set_permissions(&private.join("run.sh"), 0o755).unwrap();
+            set_permissions(&private, 0o750).unwrap();
+            let archive = temp_dir.path().join(name);
 
-        // Even seconds: zip's DOS time has 2-second steps.
-        let file_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let dir_time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+            // Act
+            create_archive(vec![private.as_path()], &archive).unwrap();
 
-        for name in [
-            "out.zip",
-            "out.tar",
-            "out.tar.gz",
-            "out.tar.xz",
-            "out.tar.bz2",
-            "out.tar.zst",
-            "out.7z",
-        ] {
+            // Assert
+            let out = temp_dir.path().join("extracted");
+            extract_unstripped(&archive, &out);
+            let mode = |path| fs::metadata(out.join(path)).unwrap().mode() & 0o7777;
+            assert_that!((name, mode("private/run.sh"))).is_equal_to((name, 0o755));
+            assert_that!((name, mode("private"))).is_equal_to((name, 0o750));
+        }
+    }
+
+    #[test]
+    fn created_archives_keep_modification_times_to_the_second() {
+        // Odd seconds: zip's DOS time has 2-second steps, so only its Unix time can hold them.
+        let file_time = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+        let dir_time = UNIX_EPOCH + Duration::from_secs(1_600_000_001);
+
+        for name in CREATABLE {
             // Arrange
             let temp_dir = TempDir::new().unwrap();
             let input = temp_dir.path().join("dir");
-            fs::create_dir_all(input.join("private")).unwrap();
-            let script = input.join("private/run.sh");
-            fs::write(&script, "#!/bin/sh").unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-            File::options()
-                .write(true)
-                .open(&script)
-                .unwrap()
-                .set_modified(file_time)
-                .unwrap();
-            fs::set_permissions(input.join("private"), fs::Permissions::from_mode(0o750)).unwrap();
-            File::open(input.join("private"))
-                .unwrap()
-                .set_modified(dir_time)
-                .unwrap();
+            fs::create_dir(&input).unwrap();
+            let file = File::create(input.join("file.txt")).unwrap();
+            file.set_modified(file_time).unwrap();
+            File::open(&input).unwrap().set_modified(dir_time).unwrap();
             let archive = temp_dir.path().join(name);
 
             // Act
             create_archive(vec![input.as_path()], &archive).unwrap();
-            let extracted = temp_dir.path().join("extracted");
-            extract_archive(
-                &archive,
-                &extracted,
-                &ExtractPrefs {
-                    strip_top_level_dir: false,
-                    output_mode: OutputModes::Manual,
-                },
-            )
-            .unwrap();
 
             // Assert
-            let script = fs::metadata(extracted.join("dir/private/run.sh")).unwrap();
-            let private = fs::metadata(extracted.join("dir/private")).unwrap();
-            assert_that!((name, script.permissions().mode() & 0o777)).is_equal_to((name, 0o755));
-            assert_that!((name, script.modified().unwrap())).is_equal_to((name, file_time));
-            assert_that!((name, private.permissions().mode() & 0o777)).is_equal_to((name, 0o750));
-            assert_that!((name, private.modified().unwrap())).is_equal_to((name, dir_time));
+            let out = temp_dir.path().join("extracted");
+            extract_unstripped(&archive, &out);
+            let modified = |path| fs::metadata(out.join(path)).unwrap().modified().unwrap();
+            assert_that!((name, modified("dir/file.txt"))).is_equal_to((name, file_time));
+            assert_that!((name, modified("dir"))).is_equal_to((name, dir_time));
+        }
+    }
+
+    #[test]
+    fn a_created_zip_holds_the_exact_unix_time_for_other_tools() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("file.txt");
+        let file = File::create(&input).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_001))
+            .unwrap();
+        let archive = temp_dir.path().join("out.zip");
+
+        // Act
+        create_archive(vec![input.as_path()], &archive).unwrap();
+
+        // Assert: field "UT", 5 bytes long, flag 1 (holds mtime), then the time.
+        let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        let entry = zip.by_index(0).unwrap();
+        let mut expected = b"UT\x05\x00\x01".to_vec();
+        expected.extend_from_slice(&1_700_000_001_u32.to_le_bytes());
+        assert_that!(entry.extra_data().unwrap().to_vec()).is_equal_to(expected);
+    }
+
+    #[test]
+    fn a_created_7z_holds_modes_the_way_p7zip_writes_them() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("bin");
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("run.sh"), "#!/bin/sh").unwrap();
+        set_permissions(&input.join("run.sh"), 0o755).unwrap();
+        set_permissions(&input, 0o750).unwrap();
+        let archive = temp_dir.path().join("out.7z");
+
+        // Act
+        create_archive(vec![input.as_path()], &archive).unwrap();
+
+        // Assert
+        let reader =
+            sevenz_rust::SevenZReader::open(&archive, sevenz_rust::Password::empty()).unwrap();
+        let mut attributes: Vec<_> = reader
+            .archive()
+            .files
+            .iter()
+            .map(|entry| (entry.name(), entry.windows_attributes()))
+            .collect();
+        attributes.sort_unstable();
+        assert_that!(attributes)
+            .is_equal_to(vec![("bin", 0x41E8_8010), ("bin/run.sh", 0x81ED_8020)]);
+    }
+
+    #[test]
+    fn several_inputs_each_go_in_at_the_archive_root_under_their_own_name() {
+        for name in CREATABLE {
+            // Arrange
+            let temp_dir = TempDir::new().unwrap();
+            let file = temp_dir.path().join("somewhere/file.txt");
+            let dir = temp_dir.path().join("elsewhere/dir");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::create_dir_all(dir.join("nested")).unwrap();
+            fs::write(&file, "foo").unwrap();
+            fs::write(dir.join("nested/inner.txt"), "bar").unwrap();
+            let archive = temp_dir.path().join(name);
+
+            // Act
+            create_archive(vec![file.as_path(), dir.as_path()], &archive).unwrap();
+
+            // Assert
+            let out = temp_dir.path().join("extracted");
+            extract_unstripped(&archive, &out);
+            assert_that!(fs::read_dir(&out).unwrap().count()).is_equal_to(2);
+            assert_that!(out.join("file.txt")).is_file_with_content("foo");
+            assert_that!(out.join("dir/nested/inner.txt")).is_file_with_content("bar");
         }
     }
 

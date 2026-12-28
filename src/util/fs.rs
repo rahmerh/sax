@@ -730,4 +730,33 @@ mod tests {
         // Assert
         assert_that!(actual).to_value().is_equal_to("file");
     }
+
+    #[test]
+    fn an_upper_case_suffix_is_still_an_archive() {
+        // Act
+        let actual = detect_archive_type(Path::new("Foo.TAR.GZ"));
+
+        // Assert
+        assert_that!(actual)
+            .to_value()
+            .is_equal_to(ArchiveType::TarGz);
+    }
+
+    #[test]
+    fn the_stem_drops_an_upper_case_suffix_and_keeps_its_own_case() {
+        // Act
+        let actual = archive_stem(Path::new("Foo.TAR.GZ"));
+
+        // Assert
+        assert_that!(actual).to_value().is_equal_to("Foo");
+    }
+
+    #[test]
+    fn a_name_that_is_only_a_suffix_is_not_an_archive() {
+        // Act
+        let actual = is_archive(Path::new(".zip"));
+
+        // Assert
+        assert_that!(actual).is_false();
+    }
 }

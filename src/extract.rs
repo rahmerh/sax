@@ -595,6 +595,7 @@ mod tests {
     use flate2::write::GzEncoder;
     use kernal::prelude::*;
     use sha1::{Digest, Sha1};
+    use std::collections::BTreeMap;
     use std::io::Write;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
@@ -1028,6 +1029,125 @@ mod tests {
         assert_that!(out_dir.join("nested/inner.txt")).is_file_with_content("world");
     }
 
+    /// Every sample with the same tree, made by other tools than sax.
+    const SAMPLES: [(&str, &[u8]); 11] = [
+        ("sample.zip", include_bytes!("../samples/sample.zip")),
+        ("sample.7z", include_bytes!("../samples/sample.7z")),
+        ("sample.tar", include_bytes!("../samples/sample.tar")),
+        ("sample.tar.gz", include_bytes!("../samples/sample.tar.gz")),
+        ("sample.tgz", include_bytes!("../samples/sample.tgz")),
+        ("sample.tar.xz", include_bytes!("../samples/sample.tar.xz")),
+        ("sample.txz", include_bytes!("../samples/sample.txz")),
+        (
+            "sample.tar.bz2",
+            include_bytes!("../samples/sample.tar.bz2"),
+        ),
+        ("sample.tbz2", include_bytes!("../samples/sample.tbz2")),
+        (
+            "sample.tar.zst",
+            include_bytes!("../samples/sample.tar.zst"),
+        ),
+        ("sample.tzst", include_bytes!("../samples/sample.tzst")),
+    ];
+
+    #[test]
+    fn extracting_archives_made_by_other_tools_gives_their_files() {
+        for (name, bytes) in SAMPLES {
+            // Arrange
+            let dir = TempDir::new().unwrap();
+            let archive_path = dir.path().join(name);
+            fs::write(&archive_path, bytes).unwrap();
+            let out_dir = dir.path().join("out");
+
+            // Act
+            extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+            // Assert
+            let expected = [
+                ("nested/deeper/data.json", "deep payload\n"),
+                ("nested/inner.txt", "nested payload\n"),
+                ("root.txt", "hello from sax sample\n"),
+                ("run.sh", "#!/bin/sh\nprintf \"sample executable\\n\"\n"),
+                (
+                    "with spaces/name with spaces.txt",
+                    "file with a spaced path\n",
+                ),
+            ]
+            .map(|(path, content)| (PathBuf::from(path), content.to_string()));
+            assert_that!((name, files_in(&out_dir))).is_equal_to((name, expected.into()));
+        }
+    }
+
+    #[test]
+    fn extracting_a_sample_with_one_top_level_directory_drops_that_directory() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("flatten-sample.tar");
+        fs::write(
+            &archive_path,
+            include_bytes!("../samples/flatten-sample.tar"),
+        )
+        .unwrap();
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &ExtractPrefs::default()).unwrap();
+
+        // Assert
+        let paths: Vec<_> = files_in(&out_dir).into_keys().collect();
+        assert_that!(paths).is_equal_to(vec![
+            PathBuf::from("README.txt"),
+            PathBuf::from("docs/nested.txt"),
+        ]);
+    }
+
+    #[test]
+    fn extracting_a_zip_with_only_a_dos_time_reads_it_as_utc() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.zip");
+        let dos_time = zip::DateTime::from_date_and_time(2024, 1, 2, 3, 4, 6).unwrap();
+        let mut archive = zip::ZipWriter::new(File::create(&archive_path).unwrap());
+        archive
+            .start_file(
+                "file.txt",
+                SimpleFileOptions::default().last_modified_time(dos_time),
+            )
+            .unwrap();
+        archive.finish().unwrap();
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert: 2024-01-02 03:04:06 UTC.
+        let modified = fs::metadata(out_dir.join("file.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_that!(modified).is_equal_to(UNIX_EPOCH + Duration::from_secs(1_704_164_646));
+    }
+
+    /// Path below `root` and contents of every file in it.
+    fn files_in(root: &Path) -> BTreeMap<PathBuf, String> {
+        let mut files = BTreeMap::new();
+        let mut dirs = vec![root.to_path_buf()];
+
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let name = path.strip_prefix(root).unwrap().to_path_buf();
+                    files.insert(name, fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+
+        files
+    }
+
     #[test]
     fn extract_archive_should_extract_rar_into_output_directory() {
         // Arrange
@@ -1035,8 +1155,16 @@ mod tests {
         let archive_path = dir.path().join("test.part01.rar");
         let out_dir = dir.path().join("out");
 
-        create_fixture_archive(&archive_path, TEST_RAR_PART_1);
-        create_fixture_archive(&dir.path().join("test.part02.rar"), TEST_RAR_PART_2);
+        fs::write(
+            &archive_path,
+            include_bytes!("../samples/sample.part01.rar"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("test.part02.rar"),
+            include_bytes!("../samples/sample.part02.rar"),
+        )
+        .unwrap();
 
         // Act
         extract_archive(
@@ -1674,42 +1802,4 @@ mod tests {
         encoder.write_all(&input).unwrap();
         encoder.finish().unwrap();
     }
-
-    fn create_fixture_archive(path: &Path, encoded: &str) {
-        fs::write(path, decode_base64(encoded)).unwrap();
-    }
-
-    fn decode_base64(input: &str) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut buffer = 0u32;
-        let mut bits = 0u8;
-
-        for byte in input.bytes() {
-            let value = match byte {
-                b'A'..=b'Z' => byte - b'A',
-                b'a'..=b'z' => byte - b'a' + 26,
-                b'0'..=b'9' => byte - b'0' + 52,
-                b'+' => 62,
-                b'/' => 63,
-                b'=' => break,
-                b'\n' | b'\r' | b'\t' | b' ' => continue,
-                other => panic!("invalid base64 byte {other}"),
-            } as u32;
-
-            buffer = (buffer << 6) | value;
-            bits += 6;
-
-            if bits >= 8 {
-                bits -= 8;
-                out.push((buffer >> bits) as u8);
-                buffer &= (1 << bits) - 1;
-            }
-        }
-
-        out
-    }
-
-    const TEST_RAR_PART_1: &str = "UmFyIRoHAQBt4SgnCwEFBwEGAQGAgIAAEP5UsygCEwvhhgAEv8UApIMC4JlDmoADAQh0ZXN0LnR4dAoDEyO9GGi6v4cPz7QlBEVUMzUFU/JQNHL7mGuFIr5z/J6B4bcvXfL11LjidU6p04HF6D3xMapGjQBCKOxFtYcNiyPkggDd6gOAjCMD/5QACQANA/frHrT1r6z629b+uPXPrr1jyJ3Fx3Gx3Hx3Ix3Jx3Kxx+bmdzdJp5RtpNJpNJpNJpNZrNfPaW1ms1ms1mszMzMz5yLZmZmZmZtNptNpt588ttNptNpvN5vN5vN/PrbbzebzicTicTicTjzpluJxOZzOZzOZzOZz52u3M6nU6nU6nU6nU6nXgL7BnvsG++w899hHvsKe+wn32HvvsK++wt782/0bXeDjwc+D94OvB/8Hfg87Hvc7zb6TSaTSaTSaTSaTWazWazWazWazWazMzMzMzMzMzMzM2m02m02m36/jzH6fj57+I+n9jaf8f2/p5j+//juvx83/+x/K7g/r/v7r/pp/T/jDv+/PW/fbg+Ly9rzeMC+MDeMD+MEeME+MHvGCvGD/jBf1gz6wb4w8+sI+sKfWE/WHv1hX6wt9YX+sMeMM97r7QxMTExMTExMTE0mk0mk0mk0mk0mk1ms1ms1ms1ms1mszMzMzMzMzMzMzNptNptNptNptNptN5vN5vN5vN5vN5vOJxOJxOJxOJxOJxOZzOZzOZzOZzOZzOp1Op1Op1Op1Op5fOJiYmJiYmJiYn+vwF13j7QxMTExMTExMTy+cTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE7yBBiIECBAgQIECBAgQIECBAgQIFdp8Wutda611rrXWutdYECBAgRpBGk0mk0mk0hpECBAgQIECBAgQIECBAgQIECBAgQIECBAgQIECBAgV2vxa611rrXWutda611gRiCBAg1iBAgQI1msFbzLPx9oazWazWeXygQIECBAgQIECBAgQIECBAgQIECBAgQIECBXZ+LXWutda611rrXWusCBAgQIECBAgQIECBAjMzMwRmZmZmGYgQIECBAgQIECBAgQIECBAgQIECBArtvi11rrXWutda611rrAgRiCBBtECBAgQIECBAgQIECBG02m02m0NvL52m07y+0BAgQIECBAgQIECBAgQIECBArt/i11rrXWutda611rrAgQIECBAgQIECBAgQIECBAgQIECBAgQIItHUSYDBQQBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
-
-    const TEST_RAR_PART_2: &str = "UmFyIRoHAQCpwsTKDAEFBwMBBgEBgICAAKB9hWAoAgsLyIEABL/FAKSDApFhDOCAAwEIdGVzdC50eHQKAxMjvRhour+HD0G8QbxAgQIECBAgQIECBAgV3Hxa611rrXWutda611gQIEYgg4iBAgQIECBAgQIECBAgQIECBAgQIECBAgQI45+5faHM8vlAgQIOIgQIECu5+LXWutda611rrXWusCBAgQIECBAgQIECBAgQIECBAgQIECBAgQIECBAgQIECBAg5nfgfmBAgQdRXWutda611rrXWusCBAgRiHUQIECBAgQIECBAgQIECBAgQIECBAgQIECBAgQIECDqdTqdTqdTqdTqdTrr5dvOWHXdWUQMFBAA=";
 }
