@@ -1,7 +1,3 @@
-/// Options for creating an archive. None yet; S007 and S008 add fields, set from `Cli` flags.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CreatePrefs {}
-
 /// Options for extracting an archive, set from `Cli` flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtractPrefs {

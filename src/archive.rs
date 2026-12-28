@@ -15,7 +15,6 @@ use xz2::write::XzEncoder;
 use zip::write::FullFileOptions;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
-use crate::prefs::CreatePrefs;
 use crate::progress::{NoProgress, ProgressRead, ProgressReporter};
 use crate::util::fs::{
     ArchiveType, DetectArchiveTypeError, IoResultExt, PathIoError, detect_archive_type,
@@ -48,19 +47,14 @@ pub enum ArchiveError {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn create_archive(
-    inputs: Vec<&Path>,
-    out: &Path,
-    prefs: &CreatePrefs,
-) -> Result<(), ArchiveError> {
+pub fn create_archive(inputs: Vec<&Path>, out: &Path) -> Result<(), ArchiveError> {
     let mut progress = NoProgress;
-    create_archive_with_progress(inputs, out, prefs, &mut progress)
+    create_archive_with_progress(inputs, out, &mut progress)
 }
 
 pub fn create_archive_with_progress(
     inputs: Vec<&Path>,
     out: &Path,
-    _prefs: &CreatePrefs,
     progress: &mut dyn ProgressReporter,
 ) -> Result<(), ArchiveError> {
     let archive_type = detect_archive_type(out)?;
@@ -423,10 +417,9 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let inputs = vec![];
         let archive = temp_dir.path().join("out.rar");
-        let prefs = CreatePrefs {};
 
         // Act
-        let actual = create_archive(inputs, &archive, &prefs);
+        let actual = create_archive(inputs, &archive);
 
         // Assert
         assert_that!(&actual).is_err();
@@ -449,12 +442,10 @@ mod tests {
         fs::write(nested_dir.join("inner.txt"), "hello").unwrap();
 
         let archive = temp_dir.path().join("out.zip");
-        let prefs = CreatePrefs {};
         let mut progress = RecordingProgress::default();
 
         // Act
-        create_archive_with_progress(vec![input_dir.as_path()], &archive, &prefs, &mut progress)
-            .unwrap();
+        create_archive_with_progress(vec![input_dir.as_path()], &archive, &mut progress).unwrap();
 
         // Assert
         assert_that!(progress.started).is_equal_to(Some(("Archiving", Some(8))));
@@ -472,10 +463,8 @@ mod tests {
 
         let archive = temp_dir.path().join("out.zip");
 
-        let prefs = CreatePrefs {};
-
         // Act
-        create_archive(vec![file.as_path()], &archive, &prefs).unwrap();
+        create_archive(vec![file.as_path()], &archive).unwrap();
 
         // Assert
         assert_that!(&archive).exists();
@@ -504,10 +493,8 @@ mod tests {
 
         let archive = temp_dir.path().join("out.tar");
 
-        let prefs = CreatePrefs {};
-
         // Act
-        create_archive(vec![file.as_path()], &archive, &prefs).unwrap();
+        create_archive(vec![file.as_path()], &archive).unwrap();
 
         // Assert
         assert_that!(&archive).exists();
@@ -537,7 +524,7 @@ mod tests {
         let archive = temp_dir.path().join("out.tar");
 
         // Act
-        create_archive(vec![input.as_path()], &archive, &CreatePrefs {}).unwrap();
+        create_archive(vec![input.as_path()], &archive).unwrap();
 
         // Assert
         let mut tar = tar::Archive::new(File::open(&archive).unwrap());
@@ -563,7 +550,7 @@ mod tests {
             let archive = input.join(name);
 
             // Act
-            create_archive(vec![input.as_path()], &archive, &CreatePrefs {}).unwrap();
+            create_archive(vec![input.as_path()], &archive).unwrap();
 
             // Assert
             let extracted_dir = temp_dir.path().join("extracted");
@@ -591,7 +578,7 @@ mod tests {
         fs::write(&archive, "keep me").unwrap();
 
         // Act
-        let actual = create_archive(vec![file.as_path()], &archive, &CreatePrefs {});
+        let actual = create_archive(vec![file.as_path()], &archive);
 
         // Assert
         assert_that!(actual).is_err();
@@ -609,7 +596,7 @@ mod tests {
         let archive = temp_dir.path().join("out.zip");
 
         // Act
-        let actual = create_archive(vec![input.as_path()], &archive, &CreatePrefs {});
+        let actual = create_archive(vec![input.as_path()], &archive);
 
         // Assert
         assert_that!(matches!(
@@ -635,7 +622,7 @@ mod tests {
         let archive = temp_dir.path().join("out.tar");
 
         // Act
-        let actual = create_archive(vec![input.as_path()], &archive, &CreatePrefs {});
+        let actual = create_archive(vec![input.as_path()], &archive);
 
         // Assert
         let message = actual.unwrap_err().to_string();
@@ -680,7 +667,7 @@ mod tests {
             let archive = temp_dir.path().join(name);
 
             // Act
-            create_archive(vec![input.as_path()], &archive, &CreatePrefs {}).unwrap();
+            create_archive(vec![input.as_path()], &archive).unwrap();
             let extracted = temp_dir.path().join("extracted");
             extract_archive(
                 &archive,
@@ -712,10 +699,8 @@ mod tests {
 
         let archive = temp_dir.path().join("out.tar.gz");
 
-        let prefs = CreatePrefs {};
-
         // Act
-        create_archive(vec![file.as_path()], &archive, &prefs).unwrap();
+        create_archive(vec![file.as_path()], &archive).unwrap();
 
         // Assert
         assert_that!(&archive).exists();
@@ -744,10 +729,8 @@ mod tests {
 
         let archive = temp_dir.path().join("out.tar.xz");
 
-        let prefs = CreatePrefs {};
-
         // Act
-        create_archive(vec![file.as_path()], &archive, &prefs).unwrap();
+        create_archive(vec![file.as_path()], &archive).unwrap();
 
         // Assert
         assert_that!(&archive).exists();
@@ -776,10 +759,8 @@ mod tests {
 
         let archive = temp_dir.path().join("out.tar.bz2");
 
-        let prefs = CreatePrefs {};
-
         // Act
-        create_archive(vec![file.as_path()], &archive, &prefs).unwrap();
+        create_archive(vec![file.as_path()], &archive).unwrap();
 
         // Assert
         assert_that!(&archive).exists();
@@ -808,10 +789,8 @@ mod tests {
 
         let archive = temp_dir.path().join("out.tar.zst");
 
-        let prefs = CreatePrefs {};
-
         // Act
-        create_archive(vec![file.as_path()], &archive, &prefs).unwrap();
+        create_archive(vec![file.as_path()], &archive).unwrap();
 
         // Assert
         assert_that!(&archive).exists();
@@ -840,10 +819,8 @@ mod tests {
 
         let archive = temp_dir.path().join("out.7z");
 
-        let prefs = CreatePrefs {};
-
         // Act
-        create_archive(vec![file.as_path()], &archive, &prefs).unwrap();
+        create_archive(vec![file.as_path()], &archive).unwrap();
 
         // Assert
         assert_that!(&archive).exists();
@@ -872,10 +849,8 @@ mod tests {
 
         let archive = temp_dir.path().join("missing-dir").join("out.zip");
 
-        let prefs = CreatePrefs {};
-
         // Act
-        create_archive(vec![file.as_path()], &archive, &prefs).unwrap();
+        create_archive(vec![file.as_path()], &archive).unwrap();
 
         // Assert
         assert_that!(&archive).exists();

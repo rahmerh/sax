@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::archive::{ArchiveError, create_archive_with_progress};
 use crate::extract::{ExtractError, extract_archive_with_progress};
-use crate::prefs::{CreatePrefs, ExtractPrefs, OutputModes};
+use crate::prefs::{ExtractPrefs, OutputModes};
 use crate::progress::TerminalProgress;
 use crate::util::fs::{archive_stem, is_archive};
 use crate::util::prompt::{Prompt, PromptError, Prompter};
@@ -139,16 +139,12 @@ impl Cli {
                 let input_paths: Vec<&Path> = inputs.iter().map(|i| i.as_path()).unique().collect();
 
                 let mut progress = TerminalProgress::stderr();
-                create_archive_with_progress(
-                    input_paths,
-                    &archive,
-                    &CreatePrefs::default(),
-                    &mut *progress,
+                create_archive_with_progress(input_paths, &archive, &mut *progress).map_err(
+                    |source| AppError::Archive {
+                        out: archive.to_path_buf(),
+                        source,
+                    },
                 )
-                .map_err(|source| AppError::Archive {
-                    out: archive.to_path_buf(),
-                    source,
-                })
             }
         }
     }
