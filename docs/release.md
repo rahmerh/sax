@@ -24,6 +24,9 @@ Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/aur/`
 ## Checks and tests
 - No CI on pushes to `main`. `make check` (format and lint) runs in the pre-commit hook; run
   `cargo test --locked` by hand before pushing.
+- `cargo test --locked` runs both levels: the unit tests inside each module, and the end-to-end tests in
+  `tests/cli.rs`, which run the built `sax` command. `make test` does the same with a 90% line-coverage
+  gate on the unit tests alone.
 - A release runs the tests again in `verify`, and nothing is published if they fail.
 
 ## Cutting a release (`.github/workflows/publish.yml`)

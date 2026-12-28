@@ -329,7 +329,8 @@ mod tests {
         let actual = parse_action(input, &prompt, &prefs);
 
         // Assert
-        assert_that!(matches!(actual.unwrap_err(), AppError::InvalidArgs(_))).is_true();
+        assert_that!(actual.unwrap_err().to_string().as_str())
+            .is_equal_to("Could not parse arguments");
     }
 
     #[test]
@@ -348,7 +349,7 @@ mod tests {
         // Act
         let actual = parse_action(
             vec![
-                archive,
+                archive.clone(),
                 temp_dir.path().join("out"),
                 temp_dir.path().join("extra"),
             ],
@@ -357,7 +358,59 @@ mod tests {
         );
 
         // Assert
-        assert_that!(matches!(actual.unwrap_err(), AppError::InvalidArgs(_))).is_true();
+        let expected = format!(
+            "Could not extract {}, too many arguments.",
+            archive.display()
+        );
+        assert_that!(actual.unwrap_err().to_string()).is_equal_to(expected);
+    }
+
+    #[test]
+    fn auto_mode_refuses_an_output_path() {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let archive = temp_dir.path().join("input.zip");
+        File::create(&archive).unwrap();
+        let prefs = ExtractPrefs {
+            strip_top_level_dir: true,
+            output_mode: OutputModes::Auto,
+        };
+
+        // Act
+        let actual = parse_action(
+            vec![archive.clone(), temp_dir.path().join("out")],
+            &MockPrompt::new(),
+            &prefs,
+        );
+
+        // Assert
+        let expected = format!(
+            "Could not extract {}, too many arguments.",
+            archive.display()
+        );
+        assert_that!(actual.unwrap_err().to_string()).is_equal_to(expected);
+    }
+
+    #[test]
+    fn an_existing_archive_followed_by_an_archive_name_is_extracted_into_a_directory_of_that_name()
+    {
+        // Arrange
+        let temp_dir = TempDir::new().unwrap();
+        let archive = temp_dir.path().join("a.zip");
+        File::create(&archive).unwrap();
+        let out = temp_dir.path().join("b.zip");
+
+        // Act
+        let actual = parse_action(
+            vec![archive.clone(), out.clone()],
+            &MockPrompt::new(),
+            &ExtractPrefs::default(),
+        );
+
+        // Assert
+        assert_that!(actual)
+            .to_value()
+            .is_equal_to(Action::Extract { archive, out });
     }
 
     #[test]
@@ -490,7 +543,7 @@ mod tests {
         // Act
         let actual = parse_action(
             vec![
-                archive,
+                archive.clone(),
                 temp_dir.path().join("out"),
                 temp_dir.path().join("extra"),
             ],
@@ -499,11 +552,15 @@ mod tests {
         );
 
         // Assert
-        assert_that!(matches!(actual.unwrap_err(), AppError::InvalidArgs(_))).is_true();
+        let expected = format!(
+            "Could not extract {}, too many arguments.",
+            archive.display()
+        );
+        assert_that!(actual.unwrap_err().to_string()).is_equal_to(expected);
     }
 
     #[test]
-    fn parse_action_should_return_error_when_no_out_dir_given() {
+    fn parse_action_should_return_error_when_no_out_dir_given_in_manual_mode() {
         // Arrange
         let temp_dir = TempDir::new().unwrap();
         let archive = temp_dir.path().join("input.zip");
@@ -516,10 +573,14 @@ mod tests {
         };
 
         // Act
-        let actual = parse_action(vec![archive], &prompt, &prefs);
+        let actual = parse_action(vec![archive.clone()], &prompt, &prefs);
 
         // Assert
-        assert_that!(matches!(actual.unwrap_err(), AppError::InvalidArgs(_))).is_true();
+        let expected = format!(
+            "Could not extract {}, output directory is required.",
+            archive.display()
+        );
+        assert_that!(actual.unwrap_err().to_string()).is_equal_to(expected);
     }
 
     #[test]
@@ -538,7 +599,7 @@ mod tests {
         // Act
         let actual = parse_action(
             vec![
-                archive,
+                archive.clone(),
                 temp_dir.path().join("out"),
                 temp_dir.path().join("extra"),
             ],
@@ -547,7 +608,11 @@ mod tests {
         );
 
         // Assert
-        assert_that!(matches!(actual.unwrap_err(), AppError::InvalidArgs(_))).is_true();
+        let expected = format!(
+            "Could not extract {}, too many arguments.",
+            archive.display()
+        );
+        assert_that!(actual.unwrap_err().to_string()).is_equal_to(expected);
     }
 
     #[test]
@@ -714,7 +779,8 @@ mod tests {
         let actual = parse_action(vec![missing], &MockPrompt::new(), &ExtractPrefs::default());
 
         // Assert
-        assert_that!(matches!(actual, Err(AppError::InvalidArgs(_)))).is_true();
+        assert_that!(actual.unwrap_err().to_string().as_str())
+            .is_equal_to("Cannot infer desired functionality from arguments.");
     }
 
     #[test]
