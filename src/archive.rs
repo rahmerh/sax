@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -90,16 +90,80 @@ pub fn create_archive_with_progress(
     }
 }
 
-/// What every append step needs: where progress goes, and which file is the archive itself.
+/// A directory, file or symlink on its way into the archive.
+struct Entry<'a> {
+    source: &'a Path,
+    /// Its path inside the archive.
+    name: &'a Path,
+    metadata: &'a fs::Metadata,
+}
+
+/// How one format stores the entries [`Walk`] finds.
+trait EntryWriter {
+    fn store_dir(&mut self, entry: &Entry) -> Result<(), ArchiveError>;
+
+    fn store_file(&mut self, entry: &Entry, contents: &mut dyn Read) -> Result<(), ArchiveError>;
+
+    /// Returns false when the format can't store symlinks.
+    fn store_symlink(&mut self, _entry: &Entry) -> Result<bool, ArchiveError> {
+        Ok(false)
+    }
+}
+
+/// Goes through the inputs and hands every entry to the format's [`EntryWriter`].
 struct Walk<'a> {
+    inputs: &'a [&'a Path],
     progress: &'a mut dyn ProgressReporter,
     archive_id: (u64, u64),
 }
 
 impl Walk<'_> {
-    /// True for the archive being written, which can sit inside an input directory.
-    fn is_archive(&self, metadata: &fs::Metadata) -> bool {
-        (metadata.dev(), metadata.ino()) == self.archive_id
+    fn store_inputs(&mut self, writer: &mut dyn EntryWriter) -> Result<(), ArchiveError> {
+        for input in self.inputs {
+            self.store(input, &input_name(input)?, writer)?;
+        }
+
+        Ok(())
+    }
+
+    fn store(
+        &mut self,
+        source: &Path,
+        name: &Path,
+        writer: &mut dyn EntryWriter,
+    ) -> Result<(), ArchiveError> {
+        let metadata = fs::symlink_metadata(source).at(source)?;
+
+        // The archive being written can sit inside an input directory.
+        if (metadata.dev(), metadata.ino()) == self.archive_id {
+            return Ok(());
+        }
+
+        self.progress.set_message(name.display().to_string());
+
+        let entry = Entry {
+            source,
+            name,
+            metadata: &metadata,
+        };
+
+        if metadata.is_dir() {
+            writer.store_dir(&entry)?;
+
+            for child in fs::read_dir(source).at(source)? {
+                let child = child.at(source)?;
+                self.store(&child.path(), &name.join(child.file_name()), writer)?;
+            }
+        } else if metadata.is_file() {
+            let file = File::open(source).at(source)?;
+            writer.store_file(&entry, &mut ProgressRead::new(file, &mut *self.progress))?;
+        } else if !(metadata.is_symlink() && writer.store_symlink(&entry)?) {
+            return Err(ArchiveError::UnsupportedInputType {
+                path: source.to_path_buf(),
+            });
+        }
+
+        Ok(())
     }
 }
 
@@ -111,33 +175,34 @@ fn write_archive(
 ) -> Result<(), ArchiveError> {
     let metadata = file.metadata()?;
     let mut walk = Walk {
+        inputs,
         progress,
         archive_id: (metadata.dev(), metadata.ino()),
     };
     let walk = &mut walk;
 
     match archive_type {
-        ArchiveType::Zip => create_zip(inputs, file, walk),
-        ArchiveType::Tar => create_tar(inputs, file, walk).map(drop),
+        ArchiveType::Zip => create_zip(file, walk),
+        ArchiveType::Tar => create_tar(file, walk).map(drop),
         ArchiveType::TarGz => {
             let encoder = GzEncoder::new(file, GzCompression::default());
-            create_tar(inputs, encoder, walk)?.finish()?;
+            create_tar(encoder, walk)?.finish()?;
             Ok(())
         }
         ArchiveType::TarXz => {
-            create_tar(inputs, XzEncoder::new(file, 6), walk)?.finish()?;
+            create_tar(XzEncoder::new(file, 6), walk)?.finish()?;
             Ok(())
         }
         ArchiveType::TarBz2 => {
             let encoder = BzEncoder::new(file, BzCompression::default());
-            create_tar(inputs, encoder, walk)?.finish()?;
+            create_tar(encoder, walk)?.finish()?;
             Ok(())
         }
         ArchiveType::TarZst => {
-            create_tar(inputs, ZstdEncoder::new(file, 0)?, walk)?.finish()?;
+            create_tar(ZstdEncoder::new(file, 0)?, walk)?.finish()?;
             Ok(())
         }
-        ArchiveType::SevenZip => create_7z(inputs, file, walk),
+        ArchiveType::SevenZip => create_7z(file, walk),
         ArchiveType::Rar => unreachable!("RAR creation was rejected before creating output"),
     }
 }
@@ -175,30 +240,28 @@ fn total_path_bytes(path: &Path) -> Result<u64, ArchiveError> {
     }
 }
 
-fn create_zip(inputs: &[&Path], file: File, walk: &mut Walk) -> Result<(), ArchiveError> {
+fn create_zip(file: File, walk: &mut Walk) -> Result<(), ArchiveError> {
     let mut archive = zip::ZipWriter::new(file);
-
-    for input in inputs {
-        let name = input_name(input)?;
-        append_zip_path(&mut archive, input, &name, walk)?;
-    }
-
+    walk.store_inputs(&mut archive)?;
     archive.finish()?;
     Ok(())
 }
 
-fn append_zip_path(
-    archive: &mut zip::ZipWriter<File>,
-    source: &Path,
-    archive_path: &Path,
-    walk: &mut Walk,
-) -> Result<(), ArchiveError> {
-    let metadata = fs::symlink_metadata(source).at(source)?;
-
-    if walk.is_archive(&metadata) {
-        return Ok(());
+impl EntryWriter for zip::ZipWriter<File> {
+    fn store_dir(&mut self, entry: &Entry) -> Result<(), ArchiveError> {
+        self.add_directory_from_path(entry.name, zip_options(entry.metadata)?)?;
+        Ok(())
     }
 
+    fn store_file(&mut self, entry: &Entry, contents: &mut dyn Read) -> Result<(), ArchiveError> {
+        self.start_file_from_path(entry.name, zip_options(entry.metadata)?)?;
+        io::copy(contents, self).at(entry.source)?;
+        Ok(())
+    }
+}
+
+/// Compression, mode and modification time for a zip entry.
+fn zip_options(metadata: &fs::Metadata) -> Result<FullFileOptions<'static, 'static>, ArchiveError> {
     let mut options = FullFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(metadata.permissions().mode());
@@ -224,149 +287,67 @@ fn append_zip_path(
         }
     }
 
-    walk.progress
-        .set_message(archive_path.display().to_string());
-
-    if metadata.is_dir() {
-        archive.add_directory_from_path(archive_path, options)?;
-
-        for entry in fs::read_dir(source).at(source)? {
-            let entry = entry.at(source)?;
-            append_zip_path(
-                archive,
-                &entry.path(),
-                &archive_path.join(entry.file_name()),
-                walk,
-            )?;
-        }
-    } else if metadata.is_file() {
-        archive.start_file_from_path(archive_path, options)?;
-        let mut reader = ProgressRead::new(File::open(source).at(source)?, &mut *walk.progress);
-        io::copy(&mut reader, archive).at(source)?;
-    } else {
-        return Err(ArchiveError::UnsupportedInputType {
-            path: source.to_path_buf(),
-        });
-    }
-
-    Ok(())
+    Ok(options)
 }
 
-fn create_tar<W: Write>(inputs: &[&Path], writer: W, walk: &mut Walk) -> Result<W, ArchiveError> {
+fn create_tar<W: Write>(writer: W, walk: &mut Walk) -> Result<W, ArchiveError> {
     let mut archive = tar::Builder::new(writer);
     archive.follow_symlinks(false);
-
-    for input in inputs {
-        let name = input_name(input)?;
-        append_tar_path(&mut archive, input, &name, walk)?;
-    }
-
+    walk.store_inputs(&mut archive)?;
     Ok(archive.into_inner()?)
 }
 
-fn append_tar_path<W: Write>(
-    archive: &mut tar::Builder<W>,
-    source: &Path,
-    archive_path: &Path,
-    walk: &mut Walk,
-) -> Result<(), ArchiveError> {
-    let metadata = fs::symlink_metadata(source).at(source)?;
-
-    if walk.is_archive(&metadata) {
-        return Ok(());
+impl<W: Write> EntryWriter for tar::Builder<W> {
+    fn store_dir(&mut self, entry: &Entry) -> Result<(), ArchiveError> {
+        self.append_dir(entry.name, entry.source).at(entry.source)?;
+        Ok(())
     }
 
-    walk.progress
-        .set_message(archive_path.display().to_string());
-
-    if metadata.is_dir() {
-        archive.append_dir(archive_path, source).at(source)?;
-
-        for entry in fs::read_dir(source).at(source)? {
-            let entry = entry.at(source)?;
-            append_tar_path(
-                archive,
-                &entry.path(),
-                &archive_path.join(entry.file_name()),
-                walk,
-            )?;
-        }
-    } else if metadata.is_file() {
+    fn store_file(&mut self, entry: &Entry, contents: &mut dyn Read) -> Result<(), ArchiveError> {
         let mut header = tar::Header::new_gnu();
-        header.set_metadata(&metadata);
-        header.set_path(archive_path)?;
+        header.set_metadata(entry.metadata);
+        header.set_path(entry.name)?;
         header.set_cksum();
-
-        let mut reader = ProgressRead::new(File::open(source).at(source)?, &mut *walk.progress);
-        archive.append(&header, &mut reader).at(source)?;
-    } else if metadata.is_symlink() {
-        // Stored as a link, not followed (follow_symlinks is off).
-        archive
-            .append_path_with_name(source, archive_path)
-            .at(source)?;
-    } else {
-        return Err(ArchiveError::UnsupportedInputType {
-            path: source.to_path_buf(),
-        });
+        self.append(&header, contents).at(entry.source)?;
+        Ok(())
     }
 
-    Ok(())
+    fn store_symlink(&mut self, entry: &Entry) -> Result<bool, ArchiveError> {
+        // Stored as a link, not followed (follow_symlinks is off).
+        self.append_path_with_name(entry.source, entry.name)
+            .at(entry.source)?;
+        Ok(true)
+    }
 }
 
-fn create_7z(inputs: &[&Path], file: File, walk: &mut Walk) -> Result<(), ArchiveError> {
+fn create_7z(file: File, walk: &mut Walk) -> Result<(), ArchiveError> {
     let mut archive = SevenZWriter::new(file)?;
-
-    for input in inputs {
-        let name = input_name(input)?;
-        append_7z_path(&mut archive, input, &name, walk)?;
-    }
-
+    walk.store_inputs(&mut archive)?;
     archive.finish()?;
     Ok(())
 }
 
-fn append_7z_path(
-    archive: &mut SevenZWriter<File>,
-    source: &Path,
-    archive_path: &Path,
-    walk: &mut Walk,
-) -> Result<(), ArchiveError> {
-    let metadata = fs::symlink_metadata(source).at(source)?;
-
-    if walk.is_archive(&metadata) {
-        return Ok(());
+impl EntryWriter for SevenZWriter<File> {
+    fn store_dir(&mut self, entry: &Entry) -> Result<(), ArchiveError> {
+        self.push_archive_entry::<&[u8]>(seven_z_entry(entry), None)?;
+        Ok(())
     }
 
-    let name = archive_path.to_string_lossy().replace('\\', "/");
-    let mut entry = SevenZArchiveEntry::from_path(source, name);
-    entry.has_windows_attributes = true;
-    entry.windows_attributes = seven_z_attributes(&metadata);
-
-    walk.progress
-        .set_message(archive_path.display().to_string());
-
-    if metadata.is_dir() {
-        archive.push_archive_entry::<&[u8]>(entry, None)?;
-
-        for child in fs::read_dir(source).at(source)? {
-            let child = child.at(source)?;
-            append_7z_path(
-                archive,
-                &child.path(),
-                &archive_path.join(child.file_name()),
-                walk,
-            )?;
+    fn store_file(&mut self, entry: &Entry, contents: &mut dyn Read) -> Result<(), ArchiveError> {
+        match self.push_archive_entry(seven_z_entry(entry), Some(contents)) {
+            Ok(_) => Ok(()),
+            Err(sevenz_rust::Error::Io(err, _)) => Err(err).at(entry.source)?,
+            Err(err) => Err(err.into()),
         }
-    } else if metadata.is_file() {
-        let reader = ProgressRead::new(File::open(source).at(source)?, &mut *walk.progress);
-        archive.push_archive_entry(entry, Some(reader))?;
-    } else {
-        return Err(ArchiveError::UnsupportedInputType {
-            path: source.to_path_buf(),
-        });
     }
+}
 
-    Ok(())
+fn seven_z_entry(entry: &Entry) -> SevenZArchiveEntry {
+    let name = entry.name.to_string_lossy().replace('\\', "/");
+    let mut stored = SevenZArchiveEntry::from_path(entry.source, name);
+    stored.has_windows_attributes = true;
+    stored.windows_attributes = seven_z_attributes(entry.metadata);
+    stored
 }
 
 /// Zip extra field id for the extended timestamp ("UT"), and its flag for "holds mtime".
@@ -627,6 +608,46 @@ mod tests {
         // Assert
         let message = actual.unwrap_err().to_string();
         assert_that!(message.as_str()).starts_with(format!("'{}': ", secret.display()).as_str());
+    }
+
+    #[test]
+    fn creating_an_archive_names_the_file_whose_contents_could_not_be_read() {
+        // Opening this file works and reading it fails: nothing is mapped at address 0.
+        let unreadable = Path::new("/proc/self/mem");
+
+        for name in ["out.zip", "out.tar", "out.7z"] {
+            // Arrange
+            let temp_dir = TempDir::new().unwrap();
+            let archive = temp_dir.path().join(name);
+
+            // Act
+            let actual = create_archive(vec![unreadable], &archive);
+
+            // Assert
+            let message = actual.unwrap_err().to_string();
+            assert_that!(message.as_str()).starts_with("'/proc/self/mem': ");
+        }
+    }
+
+    #[test]
+    fn creating_a_zip_or_7z_refuses_symlinks() {
+        for name in ["out.zip", "out.7z"] {
+            // Arrange
+            let temp_dir = TempDir::new().unwrap();
+            let link = temp_dir.path().join("link");
+            std::os::unix::fs::symlink("a.txt", &link).unwrap();
+            let archive = temp_dir.path().join(name);
+
+            // Act
+            let actual = create_archive(vec![link.as_path()], &archive);
+
+            // Assert
+            assert_that!(matches!(
+                actual,
+                Err(ArchiveError::UnsupportedInputType { path }) if path == link
+            ))
+            .is_true();
+        }
     }
 
     #[test]

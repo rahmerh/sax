@@ -60,9 +60,11 @@ With `--strip` (default; `--no-strip` turns it off):
 - So extracting the same archive twice into one directory works and updates its files.
 
 ## Creating
-- tar formats: `tar::Builder` with `follow_symlinks(false)`, so symlinks are stored as links.
-- zip and 7z walk the tree themselves and store files and dirs with their Unix mode and modification
-  time; any other entry (a symlink, a socket) fails with `unsupported input type: <path>`.
+- One walk for every format (`Walk` in `src/archive.rs`): it goes through the inputs and their trees and
+  hands each entry to the format's `EntryWriter`, which only knows how to store it.
+- Files and dirs are stored with their Unix mode and modification time. Symlinks are stored as links in
+  tar formats, never followed. Anything a format can't store (a symlink in zip or 7z, a socket) fails
+  with `unsupported input type: <path>`.
 - zip times: the DOS time (as UTC) plus the `UT` extended timestamp, which unzip, 7-Zip, libarchive
   and sax read first, so times are right in every time zone.
 - 7z modes: p7zip's attributes (`0x8000` + Unix mode in the high 16 bits), so 7-Zip restores them too.
