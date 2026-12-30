@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -15,6 +16,39 @@ fn sax(dir: &Path, args: &[&str]) -> Output {
         .stdin(Stdio::null())
         .output()
         .unwrap()
+}
+
+/// Runs sax with a umask of its own, so tests running at the same time don't notice.
+fn sax_with_umask(umask: &str, dir: &Path, args: &[&str]) -> Output {
+    Command::new("sh")
+        .args(["-c", r#"umask "$0" && exec "$@""#, umask])
+        .arg(env!("CARGO_BIN_EXE_sax"))
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// A tar holding a file for everyone to run, one for everyone to write, and an open directory.
+fn write_tar_with_open_modes(path: &Path) {
+    let mut archive = tar::Builder::new(File::create(path).unwrap());
+    for (name, kind, mode) in [
+        ("run.sh", tar::EntryType::Regular, 0o777),
+        ("notes.txt", tar::EntryType::Regular, 0o666),
+        ("shared/", tar::EntryType::Directory, 0o777),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(mode);
+        header.set_size(0);
+        archive.append_data(&mut header, name, io::empty()).unwrap();
+    }
+    archive.finish().unwrap();
 }
 
 fn stdout(output: &Output) -> &str {
@@ -122,6 +156,65 @@ fn an_error_naming_an_entry_with_control_codes_prints_them_escaped() {
     assert_that!(actual.stderr.contains(&0x1b)).is_false();
     assert_that!(actual.stderr.contains(&0x07)).is_false();
     assert_that!(stderr(&actual)).contains(r"'../\x1b]52;c;QUJD\x07'");
+}
+
+#[test]
+fn extracted_modes_lose_the_bits_the_umask_forbids() {
+    // Arrange
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path();
+    write_tar_with_open_modes(&path.join("open.tar"));
+
+    for (umask, script, notes, shared) in [
+        ("022", 0o755, 0o644, 0o755),
+        ("077", 0o700, 0o600, 0o700),
+        ("000", 0o777, 0o666, 0o777),
+    ] {
+        // Act
+        let actual = sax_with_umask(umask, path, &["open.tar", umask]);
+
+        // Assert
+        assert_that!(actual.status.code()).is_equal_to(Some(0));
+        let out = path.join(umask);
+        assert_that!((umask, mode(&out.join("run.sh")))).is_equal_to((umask, script));
+        assert_that!((umask, mode(&out.join("notes.txt")))).is_equal_to((umask, notes));
+        assert_that!((umask, mode(&out.join("shared")))).is_equal_to((umask, shared));
+    }
+}
+
+#[test]
+fn a_file_without_a_stored_mode_stays_private_under_umask_077() {
+    // Arrange
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path();
+    let mut archive = sevenz_rust2::ArchiveWriter::create(path.join("a.7z")).unwrap();
+    let entry = sevenz_rust2::ArchiveEntry::new_file("file.txt");
+    archive
+        .push_archive_entry(entry, Some(&b"foo"[..]))
+        .unwrap();
+    archive.finish().unwrap();
+
+    // Act
+    let actual = sax_with_umask("077", path, &["a.7z", "out"]);
+
+    // Assert
+    assert_that!(actual.status.code()).is_equal_to(Some(0));
+    assert_that!(mode(&path.join("out/file.txt"))).is_equal_to(0o600);
+}
+
+#[test]
+fn rar_files_stay_private_under_umask_077() {
+    // Arrange: the sample stores test.txt as 0644.
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path();
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/samples/sample.part01.rar");
+
+    // Act
+    let actual = sax_with_umask("077", path, &[sample, "out"]);
+
+    // Assert
+    assert_that!(actual.status.code()).is_equal_to(Some(0));
+    assert_that!(mode(&path.join("out/test.txt"))).is_equal_to(0o600);
 }
 
 #[test]

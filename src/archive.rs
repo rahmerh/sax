@@ -364,7 +364,7 @@ fn input_name(path: &Path) -> Result<PathBuf, ArchiveError> {
 #[cfg(test)]
 mod tests {
     use crate::progress::RecordingProgress;
-    use crate::util::fs::set_permissions;
+    use crate::util::fs::{current_umask, set_permissions};
     use kernal::prelude::*;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -671,8 +671,9 @@ mod tests {
             let out = temp_dir.path().join("extracted");
             extract_unstripped(&archive, &out);
             let mode = |path| fs::metadata(out.join(path)).unwrap().mode() & 0o7777;
-            assert_that!((name, mode("private/run.sh"))).is_equal_to((name, 0o755));
-            assert_that!((name, mode("private"))).is_equal_to((name, 0o750));
+            let allowed = !current_umask().unwrap();
+            assert_that!((name, mode("private/run.sh"))).is_equal_to((name, 0o755 & allowed));
+            assert_that!((name, mode("private"))).is_equal_to((name, 0o750 & allowed));
         }
     }
 

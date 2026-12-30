@@ -197,6 +197,24 @@ pub fn safe_join(base: &Path, rel: &Path) -> Result<PathBuf, UnsafePathError> {
     Ok(base.join(clean))
 }
 
+/// The umask of this process, read from `/proc`: the system call can only read it by changing it.
+pub fn current_umask() -> io::Result<u32> {
+    let status = fs::read_to_string(PROCESS_STATUS)?;
+
+    parse_umask(&status)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it holds no umask"))
+}
+
+pub const PROCESS_STATUS: &str = "/proc/self/status";
+
+fn parse_umask(status: &str) -> Option<u32> {
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))?;
+    u32::from_str_radix(value.trim(), 8).ok()
+}
+
+/// Sets the permission bits of `mode`, never setuid, setgid or sticky. The umask doesn't apply.
 pub fn set_permissions(path: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))
 }
@@ -242,6 +260,24 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn parse_umask_should_read_the_octal_umask_line() {
+        // Act
+        let actual = parse_umask("Name:\tsax\nUmask:\t0027\nState:\tR (running)\n");
+
+        // Assert
+        assert_that!(actual).is_equal_to(Some(0o027));
+    }
+
+    #[test]
+    fn parse_umask_should_find_nothing_without_a_umask_line() {
+        // Act
+        let actual = parse_umask("Name:\tsax\nState:\tR (running)\n");
+
+        // Assert
+        assert_that!(actual).is_equal_to(None);
+    }
 
     #[test]
     fn move_dir_contents_should_move_content_recursively_when_called() {

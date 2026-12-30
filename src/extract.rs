@@ -19,8 +19,8 @@ use crate::prefs::ExtractPrefs;
 use crate::progress::{NoProgress, ProgressRead, ProgressReporter};
 use crate::rar::{self, Redirect};
 use crate::util::fs::{
-    ArchiveType, DetectArchiveTypeError, IoResultExt, PathIoError, UnsafePathError,
-    available_space, create_dir_no_follow, detect_archive_type, move_dir_contents,
+    ArchiveType, DetectArchiveTypeError, IoResultExt, PROCESS_STATUS, PathIoError, UnsafePathError,
+    available_space, create_dir_no_follow, current_umask, detect_archive_type, move_dir_contents,
     prepare_file_path, safe_join, set_permissions, try_get_only_child_dir,
 };
 
@@ -217,7 +217,8 @@ struct Meta {
     modified: Option<SystemTime>,
 }
 
-/// Directory metadata, relative to the extraction root. It is applied last, deepest first, so a
+/// Directory metadata, relative to the extraction root, its modes already without the bits the
+/// umask forbids. It is applied last, deepest first, so a
 /// read-only directory doesn't stop its own contents from being written or moved, and writing
 /// into a directory doesn't undo its restored modification time.
 type DirMeta = Vec<(PathBuf, Meta)>;
@@ -252,13 +253,14 @@ fn apply_dir_meta(out: &Path, dirs: &DirMeta, stripped: &Path) -> Result<(), Ext
 
 /// Where every format writes its entries. It keeps each one inside `root` (never through a
 /// symlink), stops before the disk is full, refuses entries larger than declared, and restores
-/// modes and times.
+/// modes (as far as the user's umask allows) and times.
 struct Sink<'a> {
     root: PathBuf,
     format: &'static str,
     progress: &'a mut dyn ProgressReporter,
     /// Free bytes left on `root`'s file system, counting down as entries are written.
     space_left: u64,
+    umask: u32,
     dirs: DirMeta,
 }
 
@@ -273,6 +275,7 @@ impl<'a> Sink<'a> {
             format,
             progress,
             space_left: available_space(root).at(root)?,
+            umask: current_umask().at(Path::new(PROCESS_STATUS))?,
             dirs: DirMeta::new(),
         })
     }
@@ -290,10 +293,20 @@ impl<'a> Sink<'a> {
         create_dir_no_follow(&self.root, path).at(path)?;
 
         if meta != Meta::default() {
+            let meta = Meta {
+                mode: meta.mode.map(|mode| mode & !self.umask),
+                ..meta
+            };
             let relative = path.strip_prefix(&self.root).unwrap_or(path);
             self.dirs.push((relative.to_path_buf(), meta));
         }
 
+        Ok(())
+    }
+
+    /// Gives a file its stored mode, without the bits the umask forbids.
+    fn set_file_mode(&self, path: &Path, mode: u32) -> Result<(), ExtractError> {
+        set_permissions(path, mode & !self.umask).at(path)?;
         Ok(())
     }
 
@@ -340,8 +353,7 @@ impl<'a> Sink<'a> {
             file.set_modified(modified).at(path)?;
         }
 
-        set_permissions(path, meta.mode.unwrap_or(0o644)).at(path)?;
-        Ok(())
+        self.set_file_mode(path, meta.mode.unwrap_or(0o644))
     }
 }
 
@@ -636,14 +648,15 @@ fn extract_rar(
         prepare_file_path(&sink.root, &dest).at(&dest)?;
         sink.progress.set_message(name.display().to_string());
 
-        // unrar writes the file and restores its own time and mode, setuid bits included.
+        // unrar writes the file and restores its own time and mode, setuid bits included and
+        // whatever the umask says.
         archive = header
             .extract_to(&dest)
             .map_err(|source| ExtractError::RarEntry { path: name, source })?;
         if let Ok(metadata) = fs::symlink_metadata(&dest)
             && metadata.is_file()
         {
-            set_permissions(&dest, metadata.mode()).at(&dest)?;
+            sink.set_file_mode(&dest, metadata.mode())?;
         }
         sink.progress.inc(size);
         extracted.insert(dest);
@@ -674,6 +687,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let mut progress = RecordingProgress::default();
         let mut sink = Sink::new(temp_dir.path(), "TEST", &mut progress).unwrap();
+        sink.umask = 0o022;
         let path = temp_dir.path().join("nested/run.sh");
         let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let meta = Meta {
@@ -1364,7 +1378,7 @@ mod tests {
             // Assert
             assert_that!(actual).is_ok();
             assert_that!(locked.join("file.txt")).is_file_with_content("hello");
-            assert_that!(mode(&locked)).is_equal_to(0o555);
+            assert_that!(mode(&locked)).is_equal_to(0o555 & !current_umask().unwrap());
 
             // TempDir can't clean up a read-only dir.
             set_permissions(&locked, 0o755).unwrap();
@@ -1426,6 +1440,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let mut progress = NoProgress;
         let mut sink = Sink::new(temp_dir.path(), "TEST", &mut progress).unwrap();
+        sink.umask = 0o022;
         let path = temp_dir.path().join("run.sh");
         let meta = Meta {
             mode: Some(0o7755),
@@ -1441,11 +1456,12 @@ mod tests {
     }
 
     #[test]
-    fn extracting_a_file_without_a_stored_mode_gives_it_0o644() {
+    fn extracting_a_file_without_a_stored_mode_gives_it_0o644_within_the_umask() {
         // Arrange
         let temp_dir = TempDir::new().unwrap();
         let mut progress = NoProgress;
         let mut sink = Sink::new(temp_dir.path(), "TEST", &mut progress).unwrap();
+        sink.umask = 0o027;
         let path = temp_dir.path().join("file.txt");
 
         // Act
@@ -1453,7 +1469,7 @@ mod tests {
             .unwrap();
 
         // Assert
-        assert_that!(mode(&path)).is_equal_to(0o644);
+        assert_that!(mode(&path)).is_equal_to(0o640);
     }
 
     #[test]
@@ -1470,7 +1486,7 @@ mod tests {
         extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
 
         // Assert
-        assert_that!(mode(&out_dir.join("shared"))).is_equal_to(0o777);
+        assert_that!(mode(&out_dir.join("shared"))).is_equal_to(0o777 & !current_umask().unwrap());
     }
 
     #[test]
@@ -1643,7 +1659,30 @@ mod tests {
         // Assert
         assert_that!(out_dir.join("dir/one.txt")).is_file_with_content("foo");
         assert_that!(out_dir.join("two.txt")).is_file_with_content("foo");
-        assert_that!(mode(&out_dir.join("two.txt"))).is_equal_to(0o755);
+        assert_that!(mode(&out_dir.join("two.txt"))).is_equal_to(0o755 & !current_umask().unwrap());
+    }
+
+    #[test]
+    fn extracting_a_rar_takes_the_bits_the_umask_forbids_off_files_and_copies() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.rar");
+        create_rar(
+            &archive_path,
+            &[
+                rar_file("one.sh", 0o100777, "foo"),
+                rar_link("two.sh", 0o100777, RAR_REDIR_FILE_COPY, "one.sh"),
+            ],
+        );
+        let out_dir = dir.path().join("out");
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        let expected = 0o777 & !current_umask().unwrap();
+        assert_that!(mode(&out_dir.join("one.sh"))).is_equal_to(expected);
+        assert_that!(mode(&out_dir.join("two.sh"))).is_equal_to(expected);
     }
 
     #[test]
@@ -1712,7 +1751,7 @@ mod tests {
         extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
 
         // Assert
-        assert_that!(mode(&out_dir.join("run.sh"))).is_equal_to(0o755);
+        assert_that!(mode(&out_dir.join("run.sh"))).is_equal_to(0o755 & !current_umask().unwrap());
     }
 
     #[test]

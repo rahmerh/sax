@@ -47,10 +47,13 @@ Every format writes through one `Sink` (`src/extract.rs`); the libraries only de
   memory to extract, more than the 524288 KiB sax allows`.
 - 7z methods: LZMA, LZMA2, uncompressed, and the BCJ, BCJ2 and delta filters. Others (PPMd, BZip2,
   encryption) fail as unsupported.
-- Modes: the entry's mode masked to `0o777` (no setuid/sticky); files without one get `0o644`. zip
-  and tar store one; 7z only with p7zip's Unix extension (attributes `0x8000`, mode in the high 16
-  bits), which sax writes. unrar restores RAR modes and times itself; sax masks
-  the mode afterwards.
+- Modes: the entry's mode masked to `0o777` (no setuid/sticky), or `0o644` for a file without one, and
+  then without the bits the user's umask forbids: under `022` a stored `0777` becomes `0755`. So the maker
+  of an archive can't open the user's files to others; with `umask 000` every bit comes back. The umask
+  is read once per extract from `/proc/self/status`, so extracting needs `/proc`.
+- Stored modes: zip and tar have one; 7z only with p7zip's Unix extension (attributes `0x8000`, mode in
+  the high 16 bits), which sax writes. unrar restores RAR modes and times itself; sax masks the mode
+  right after each file.
 - Times: modification times are restored. zip: the `UT` extended timestamp when present, else the
   DOS time read as UTC.
 - Directory modes and times are applied last, deepest first, so a read-only directory still gets its
