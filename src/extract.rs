@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
+use sevenz_rust2::{ArchiveEntry, ArchiveReader, EntryDecision, Password};
 use tar::EntryType;
 use thiserror::Error;
 use time::PrimitiveDateTime;
@@ -14,7 +15,6 @@ use xz2::read::XzDecoder;
 use zip::extra_fields::ExtraField;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
-use crate::archive::SEVEN_Z_UNIX_EXTENSION;
 use crate::prefs::ExtractPrefs;
 use crate::progress::{NoProgress, ProgressRead, ProgressReporter};
 use crate::rar::{self, Redirect};
@@ -90,9 +90,25 @@ pub enum ExtractError {
     #[error("ZIP archive error: {0}")]
     Zip(#[from] zip::result::ZipError),
     #[error("7z archive error: {0}")]
-    SevenZip(#[from] sevenz_rust::Error),
+    SevenZip(sevenz_rust2::Error),
+    #[error(
+        "the 7z archive needs {needed_kb} KiB of memory to extract, more than the {limit_kb} KiB sax allows"
+    )]
+    TooMuchMemory { needed_kb: usize, limit_kb: usize },
     #[error("RAR archive error: {0}")]
     Rar(#[from] unrar_ng::error::UnrarError),
+}
+
+impl From<sevenz_rust2::Error> for ExtractError {
+    fn from(err: sevenz_rust2::Error) -> Self {
+        match err {
+            sevenz_rust2::Error::MaxMemLimited { max_kb, actaul_kb } => Self::TooMuchMemory {
+                needed_kb: actaul_kb,
+                limit_kb: max_kb,
+            },
+            err => Self::SevenZip(err),
+        }
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -350,7 +366,7 @@ fn extract_archive_to(
             let decoder = ZstdDecoder::new(File::open(path).at(path)?).at(path)?;
             extract_tar(decoder, out, progress)
         }
-        ArchiveType::SevenZip => extract_7z(path, out, progress),
+        ArchiveType::SevenZip => extract_7z(path, out, progress, SEVEN_Z_MEMORY_LIMIT_KB),
         ArchiveType::Rar => extract_rar(path, out, progress),
     };
 
@@ -469,55 +485,35 @@ where
     Ok(sink.dirs)
 }
 
+/// p7zip's flag for "the high 16 bits of the attributes hold a Unix mode".
+const SEVEN_Z_UNIX_EXTENSION: u32 = 0x8000;
+
+/// Most memory the header, or one decoder's dictionary, of a 7z may take. 7-Zip's Ultra preset
+/// uses a dictionary of 256 MiB; this is twice that.
+const SEVEN_Z_MEMORY_LIMIT_KB: usize = 512 * 1024;
+
 fn extract_7z(
     path: &Path,
     out: &Path,
     progress: &mut dyn ProgressReporter,
+    memory_limit_kb: usize,
 ) -> Result<DirMeta, ExtractError> {
     progress.start("Extracting", None);
     let mut sink = Sink::new(out, "7z", progress)?;
     let mut failed = None;
 
-    // sevenz-rust joins entry names onto `out` unchecked (the ignored last argument), so every
-    // entry goes through the sink instead.
-    sevenz_rust::decompress_file_with_extract_fn(path, out, |entry, reader, _| {
-        let step = (|| {
-            let dest = match sink.path(Path::new(entry.name())) {
-                Ok(dest) => dest,
-                // An unnamed directory entry is the archive root, which `out` already is.
-                Err(ExtractError::UnsafeArchivePath {
-                    source: UnsafePathError::Empty,
-                    ..
-                }) if entry.is_directory() => return Ok(()),
-                Err(err) => return Err(err),
-            };
+    // Straight through the reader: the library's own extract functions build a path and check it
+    // against the disk before sax sees the entry, and here only the sink decides about paths.
+    let file = File::open(path).at(path)?;
+    let mut reader =
+        ArchiveReader::new_with_memory_limit(file, Password::empty(), memory_limit_kb)?;
 
-            let attributes = entry.windows_attributes();
-            let meta = Meta {
-                mode: (entry.has_windows_attributes && attributes & SEVEN_Z_UNIX_EXTENSION != 0)
-                    .then_some(attributes >> 16),
-                modified: entry
-                    .has_last_modified_date
-                    .then(|| entry.last_modified_date().into()),
-            };
-
-            if entry.is_directory() {
-                sink.dir(&dest, meta)
-            } else if !meta.mode.is_none_or(is_regular_mode) {
-                // Entries share one compressed stream: read past this one to reach the next.
-                io::copy(reader, &mut io::sink())?;
-                Ok(())
-            } else {
-                sink.progress.set_message(entry.name().to_string());
-                sink.file(&dest, entry.size(), reader, meta)
-            }
-        })();
-
-        match step {
-            Ok(()) => Ok(true),
+    reader.for_each_entries_with_decision(|entry, contents| {
+        match extract_7z_entry(&mut sink, entry, contents) {
+            Ok(()) => Ok(EntryDecision::Continue),
             Err(err) => {
                 failed = Some(err);
-                Ok(false)
+                Ok(EntryDecision::Stop)
             }
         }
     })?;
@@ -525,6 +521,41 @@ fn extract_7z(
     match failed {
         Some(err) => Err(err),
         None => Ok(sink.dirs),
+    }
+}
+
+fn extract_7z_entry(
+    sink: &mut Sink,
+    entry: &ArchiveEntry,
+    contents: &mut dyn Read,
+) -> Result<(), ExtractError> {
+    let dest = match sink.path(Path::new(entry.name())) {
+        Ok(dest) => dest,
+        // An unnamed directory entry is the archive root, which the output already is.
+        Err(ExtractError::UnsafeArchivePath {
+            source: UnsafePathError::Empty,
+            ..
+        }) if entry.is_directory() => return Ok(()),
+        Err(err) => return Err(err),
+    };
+
+    let attributes = entry.windows_attributes();
+    let meta = Meta {
+        mode: (entry.has_windows_attributes && attributes & SEVEN_Z_UNIX_EXTENSION != 0)
+            .then_some(attributes >> 16),
+        modified: entry
+            .has_last_modified_date
+            .then(|| entry.last_modified_date().into()),
+    };
+
+    if entry.is_directory() {
+        sink.dir(&dest, meta)
+    } else if meta.mode.is_none_or(is_regular_mode) {
+        sink.progress.set_message(entry.name().to_string());
+        sink.file(&dest, entry.size(), contents, meta)
+    } else {
+        // The reader itself reads past what is skipped.
+        Ok(())
     }
 }
 
@@ -996,6 +1027,66 @@ mod tests {
         assert_that!(out_dir.join("package/nested/inner.txt")).is_file_with_content("world");
     }
 
+    fn create_7z(path: &Path, files: &[(&str, &[u8])]) {
+        let mut writer = sevenz_rust2::ArchiveWriter::create(path).unwrap();
+        for (name, contents) in files {
+            writer
+                .push_archive_entry(ArchiveEntry::new_file(name), Some(*contents))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn extracting_a_7z_replaces_symlinks_in_the_output_instead_of_following_them() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.7z");
+        create_7z(
+            &archive_path,
+            &[("file.txt", b"new"), ("nested/inner.txt", b"new")],
+        );
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("outside.txt"), "untouched").unwrap();
+        let out_dir = dir.path().join("out");
+        fs::create_dir(&out_dir).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("outside.txt"), out_dir.join("file.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(&elsewhere, out_dir.join("nested")).unwrap();
+
+        // Act
+        extract_archive(&archive_path, &out_dir, &KEEP_TOP_LEVEL).unwrap();
+
+        // Assert
+        for name in ["file.txt", "nested"] {
+            let metadata = fs::symlink_metadata(out_dir.join(name)).unwrap();
+            assert_that!(metadata.is_symlink()).is_false();
+        }
+        assert_that!(out_dir.join("file.txt")).is_file_with_content("new");
+        assert_that!(out_dir.join("nested/inner.txt")).is_file_with_content("new");
+        assert_that!(elsewhere.join("outside.txt")).is_file_with_content("untouched");
+        assert_that!(elsewhere.join("inner.txt").exists()).is_false();
+    }
+
+    #[test]
+    fn extracting_a_7z_that_needs_more_memory_than_the_limit_fails_with_both_amounts() {
+        // Arrange: the decoder's dictionary is as large as the file, 256 KiB.
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("a.7z");
+        create_7z(&archive_path, &[("zeros.bin", &vec![0; 256 * 1024])]);
+
+        // Act
+        let actual = extract_7z(&archive_path, dir.path(), &mut NoProgress, 128);
+
+        // Assert
+        let message = actual.unwrap_err().to_string();
+        assert_that!(message.as_str()).starts_with("the 7z archive needs 3");
+        assert_that!(message.as_str())
+            .ends_with(" KiB of memory to extract, more than the 128 KiB sax allows");
+        assert_that!(dir.path().join("zeros.bin").exists()).is_false();
+    }
+
     #[test]
     fn extract_archive_should_reject_7z_entry_escaping_output_directory() {
         // Arrange
@@ -1003,14 +1094,7 @@ mod tests {
         let archive_path = dir.path().join("evil.7z");
         let out_dir = dir.path().join("out");
 
-        let mut writer = sevenz_rust::SevenZWriter::create(&archive_path).unwrap();
-        let mut entry = sevenz_rust::SevenZArchiveEntry::new();
-        entry.name = "../escape.txt".to_string();
-        entry.has_stream = true;
-        writer
-            .push_archive_entry(entry, Some(&b"pwned"[..]))
-            .unwrap();
-        writer.finish().unwrap();
+        create_7z(&archive_path, &[("../escape.txt", b"pwned")]);
 
         // Act
         let actual = extract_archive(
@@ -1038,16 +1122,13 @@ mod tests {
     fn extract_archive_should_extract_7z_into_output_directory() {
         // Arrange
         let dir = TempDir::new().unwrap();
-        let input_dir = dir.path().join("input");
-        let nested_dir = input_dir.join("nested");
         let archive_path = dir.path().join("a.7z");
         let out_dir = dir.path().join("out");
 
-        fs::create_dir_all(&nested_dir).unwrap();
-        fs::write(input_dir.join("root.txt"), "hello").unwrap();
-        fs::write(nested_dir.join("inner.txt"), "world").unwrap();
-
-        sevenz_rust::compress_to_path(&input_dir, &archive_path).unwrap();
+        create_7z(
+            &archive_path,
+            &[("root.txt", b"hello"), ("nested/inner.txt", b"world")],
+        );
 
         // Act
         extract_archive(
@@ -1445,14 +1526,14 @@ mod tests {
         // Arrange: one solid block, so skipping an entry must still read past its data.
         let dir = TempDir::new().unwrap();
         let archive_path = dir.path().join("a.7z");
-        let mut writer = sevenz_rust::SevenZWriter::create(&archive_path).unwrap();
+        let mut writer = sevenz_rust2::ArchiveWriter::create(&archive_path).unwrap();
         let entries = [
             ("link", 0o120777),
             ("fifo", 0o010644),
             ("file.txt", 0o100644),
         ]
         .map(|(name, mode)| {
-            let mut entry = sevenz_rust::SevenZArchiveEntry::new();
+            let mut entry = ArchiveEntry::new();
             entry.name = name.to_string();
             entry.has_stream = true;
             entry.has_windows_attributes = true;
@@ -1463,9 +1544,7 @@ mod tests {
         writer
             .push_archive_entries(
                 entries.to_vec(),
-                sevenz_rust::SeqReader::new(Vec::<sevenz_rust::SourceReader<&[u8]>>::from(
-                    contents,
-                )),
+                Vec::<sevenz_rust2::SourceReader<&[u8]>>::from(contents),
             )
             .unwrap();
         writer.finish().unwrap();

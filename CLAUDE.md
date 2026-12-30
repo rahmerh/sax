@@ -16,7 +16,7 @@ update that file in the same commit. They describe sax as it is now, not its his
 ## Stack
 
 - Rust, edition 2024. CLI and flags via `clap`, prompts via `dialoguer`.
-- One crate per format: `zip`, `tar`, `flate2`, `xz2`, `bzip2`, `zstd`, `sevenz-rust`, `unrar-ng` (plus `unrar-ng-sys`, only in `src/rar.rs`).
+- One crate per format: `zip`, `tar`, `flate2`, `xz2`, `bzip2`, `zstd`, `sevenz-rust2`, `unrar-ng` (plus `unrar-ng-sys`, only in `src/rar.rs`).
 - Format and lint: `cargo fmt` + `cargo clippy`, `shfmt -i 2` + `shellcheck`. Hooks in `.githooks` (`git config core.hooksPath .githooks`).
 - Tests: unit tests inside each module (`kernal` asserts, `mockall` for the prompt, `tempfile`), end-to-end
   tests of the built command in `tests/cli.rs`.

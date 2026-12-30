@@ -13,7 +13,7 @@ Code: `src/extract.rs`, `src/rar.rs`, `src/archive.rs`, `src/util/fs.rs`
 | tar + xz | `.tar.xz`, `.txz` | yes | yes | xz level 6 |
 | tar + bzip2 | `.tar.bz2`, `.tbz2` | yes | yes | bzip2 default (6) |
 | tar + zstd | `.tar.zst`, `.tzst` | yes | yes | zstd level 0 (library default, 3) |
-| 7z | `.7z` | yes | yes | sevenz-rust default |
+| 7z | `.7z` | yes | yes | LZMA2, sevenz-rust2 default (6) |
 | RAR | `.rar` | yes | no: `creating RAR archives is not supported` | - |
 
 ## Detection
@@ -25,8 +25,8 @@ Code: `src/extract.rs`, `src/rar.rs`, `src/archive.rs`, `src/util/fs.rs`
 Every format writes through one `Sink` (`src/extract.rs`); the libraries only decode.
 - Paths: every entry name goes through `safe_join`: empty, absolute or `..` paths fail the whole
   extract with `unsafe ZIP|TAR|7z|RAR path '<p>': <reason>`. `.` parts are dropped. sax builds each
-  path itself, also for 7z (sevenz-rust joins names unchecked) and RAR (entry by entry with
-  `extract_to`). An unnamed 7z directory entry is the root and is skipped.
+  path itself, also for 7z (read with `ArchiveReader`, not with sevenz-rust2's own extract functions,
+  which check paths their own way) and RAR (entry by entry with `extract_to`). An unnamed 7z directory entry is the root and is skipped.
 - Symlinks already in the output are never followed: a link where a directory goes is replaced by a
   real directory, and anything non-directory where a file goes (link, hard link, file) is removed
   before writing (`create_dir_no_follow`, `prepare_file_path` in `src/util/fs.rs`).
@@ -41,6 +41,12 @@ Every format writes through one `Sink` (`src/extract.rs`); the libraries only de
   declared (a zip bomb lying about its size) fails with `'<p>' holds more data than the <n> bytes
   the archive declares for it` and is removed. On a compressing file system this can refuse an
   archive that would have fit.
+- 7z memory: the header and each decoder dictionary may take at most 512 MiB
+  (`SEVEN_Z_MEMORY_LIMIT_KB`), twice the dictionary of 7-Zip's Ultra preset. A dictionary counts for no
+  more than the data it unpacks. Above the limit the extract fails with `the 7z archive needs <n> KiB of
+  memory to extract, more than the 524288 KiB sax allows`.
+- 7z methods: LZMA, LZMA2, uncompressed, and the BCJ, BCJ2 and delta filters. Others (PPMd, BZip2,
+  encryption) fail as unsupported.
 - Modes: the entry's mode masked to `0o777` (no setuid/sticky); files without one get `0o644`. zip
   and tar store one; 7z only with p7zip's Unix extension (attributes `0x8000`, mode in the high 16
   bits), which sax writes. unrar restores RAR modes and times itself; sax masks
@@ -75,6 +81,7 @@ With `--strip` (default; `--no-strip` turns it off):
 - zip times: the DOS time (as UTC) plus the `UT` extended timestamp, which unzip, 7-Zip, libarchive
   and sax read first, so times are right in every time zone.
 - 7z modes: p7zip's attributes (`0x8000` + Unix mode in the high 16 bits), so 7-Zip restores them too.
+  sevenz-rust2 writes them (`ArchiveEntry::from_path`).
 - An input with no file name (`/`, `..`) fails with `input path has no file name: <path>`.
 - The archive is opened with `create_new`, so an existing file is never overwritten, even one that
   appeared after the CLI checked.

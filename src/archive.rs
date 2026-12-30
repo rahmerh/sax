@@ -8,7 +8,7 @@ use bzip2::Compression as BzCompression;
 use bzip2::write::BzEncoder;
 use flate2::Compression as GzCompression;
 use flate2::write::GzEncoder;
-use sevenz_rust::{SevenZArchiveEntry, SevenZWriter};
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
 use thiserror::Error;
 use time::{OffsetDateTime, PrimitiveDateTime};
 use xz2::write::XzEncoder;
@@ -43,7 +43,7 @@ pub enum ArchiveError {
     #[error("ZIP archive error: {0}")]
     Zip(#[from] zip::result::ZipError),
     #[error("7z archive error: {0}")]
-    SevenZip(#[from] sevenz_rust::Error),
+    SevenZip(#[from] sevenz_rust2::Error),
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -321,13 +321,13 @@ impl<W: Write> EntryWriter for tar::Builder<W> {
 }
 
 fn create_7z(file: File, walk: &mut Walk) -> Result<(), ArchiveError> {
-    let mut archive = SevenZWriter::new(file)?;
+    let mut archive = ArchiveWriter::new(file)?;
     walk.store_inputs(&mut archive)?;
     archive.finish()?;
     Ok(())
 }
 
-impl EntryWriter for SevenZWriter<File> {
+impl EntryWriter for ArchiveWriter<File> {
     fn store_dir(&mut self, entry: &Entry) -> Result<(), ArchiveError> {
         self.push_archive_entry::<&[u8]>(seven_z_entry(entry), None)?;
         Ok(())
@@ -336,40 +336,22 @@ impl EntryWriter for SevenZWriter<File> {
     fn store_file(&mut self, entry: &Entry, contents: &mut dyn Read) -> Result<(), ArchiveError> {
         match self.push_archive_entry(seven_z_entry(entry), Some(contents)) {
             Ok(_) => Ok(()),
-            Err(sevenz_rust::Error::Io(err, _)) => Err(err).at(entry.source)?,
+            Err(sevenz_rust2::Error::Io(err, _)) => Err(err).at(entry.source)?,
             Err(err) => Err(err.into()),
         }
     }
 }
 
-fn seven_z_entry(entry: &Entry) -> SevenZArchiveEntry {
+/// Times and attributes come from the file. The library stores the Unix mode in the attributes the
+/// way p7zip does, so 7-Zip and sax restore it.
+fn seven_z_entry(entry: &Entry) -> ArchiveEntry {
     let name = entry.name.to_string_lossy().replace('\\', "/");
-    let mut stored = SevenZArchiveEntry::from_path(entry.source, name);
-    stored.has_windows_attributes = true;
-    stored.windows_attributes = seven_z_attributes(entry.metadata);
-    stored
+    ArchiveEntry::from_path(entry.source, name)
 }
 
 /// Zip extra field id for the extended timestamp ("UT"), and its flag for "holds mtime".
 const ZIP_EXTENDED_TIMESTAMP: u16 = 0x5455;
 const ZIP_TIMESTAMP_HAS_MTIME: u8 = 0x01;
-
-/// p7zip's flag for "the high 16 bits of the attributes hold a Unix mode".
-pub const SEVEN_Z_UNIX_EXTENSION: u32 = 0x8000;
-const WINDOWS_DIRECTORY: u32 = 0x10;
-const WINDOWS_ARCHIVE: u32 = 0x20;
-
-/// 7z attributes the way p7zip writes them: the Unix mode (with file type) in the high 16 bits,
-/// so 7-Zip and sax restore it, plus the Windows directory or archive flag.
-fn seven_z_attributes(metadata: &fs::Metadata) -> u32 {
-    let kind = if metadata.is_dir() {
-        WINDOWS_DIRECTORY
-    } else {
-        WINDOWS_ARCHIVE
-    };
-
-    ((metadata.mode() & 0xFFFF) << 16) | SEVEN_Z_UNIX_EXTENSION | kind
-}
 
 fn input_name(path: &Path) -> Result<PathBuf, ArchiveError> {
     path.file_name()
@@ -759,7 +741,7 @@ mod tests {
 
         // Assert
         let reader =
-            sevenz_rust::SevenZReader::open(&archive, sevenz_rust::Password::empty()).unwrap();
+            sevenz_rust2::ArchiveReader::open(&archive, sevenz_rust2::Password::empty()).unwrap();
         let mut attributes: Vec<_> = reader
             .archive()
             .files
