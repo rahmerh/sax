@@ -1,6 +1,7 @@
 //! Runs the built `sax` command the way a script does: no terminal, output piped.
 
 use std::fs::{self, File};
+use std::io;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -94,6 +95,33 @@ fn a_corrupt_archive_exits_1_with_one_line_naming_the_archive_and_the_output() {
     assert_that!(actual.status.code()).is_equal_to(Some(1));
     assert_that!(stderr(&actual)).starts_with("could not extract archive bad.zip to out: ");
     assert_that!(stderr(&actual).lines().count()).is_equal_to(1);
+}
+
+#[test]
+fn an_error_naming_an_entry_with_control_codes_prints_them_escaped() {
+    // Arrange
+    let temp_dir = TempDir::new().unwrap();
+    let mut header = tar::Header::new_gnu();
+    let name = b"../\x1b]52;c;QUJD\x07";
+    // Straight into the header: the tar crate refuses to write a path with `..`.
+    header.as_mut_bytes()[..name.len()].copy_from_slice(name);
+    header.set_size(0);
+    header.set_mode(0o644);
+    header.set_cksum();
+    let file = File::create(temp_dir.path().join("evil.tar")).unwrap();
+    let mut archive = tar::Builder::new(file);
+    archive.append(&header, io::empty()).unwrap();
+    archive.finish().unwrap();
+
+    // Act
+    let actual = sax(temp_dir.path(), &["evil.tar", "out"]);
+
+    // Assert
+    assert_that!(actual.status.code()).is_equal_to(Some(1));
+    assert_that!(stderr(&actual).lines().count()).is_equal_to(1);
+    assert_that!(actual.stderr.contains(&0x1b)).is_false();
+    assert_that!(actual.stderr.contains(&0x07)).is_false();
+    assert_that!(stderr(&actual)).contains(r"'../\x1b]52;c;QUJD\x07'");
 }
 
 #[test]

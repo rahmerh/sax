@@ -1,7 +1,7 @@
 # CLI
 
 How `sax <PATH>...` decides between extracting and creating, where output goes, and the flags.
-Code: `src/cli.rs`, `src/prefs.rs`, `src/util/prompt.rs`, `src/theme.rs`, `src/main.rs`
+Code: `src/cli.rs`, `src/prefs.rs`, `src/util/prompt.rs`, `src/util/terminal.rs`, `src/theme.rs`, `src/main.rs`
 
 ## Picking the action
 - No paths: prints help (name, version, usage, supported formats) and exits 0.
@@ -39,6 +39,7 @@ The output directory depends on the output mode flag (see "Flags"):
   elapsed time and the current entry, which is truncated to fit the terminal width. It is cleared when done.
 - With a known total (creating; extracting zip), it is a bar over uncompressed bytes. Tar, 7z and rar
   extraction have no total up front, so they show a spinner with bytes so far.
+- Control characters in the entry's name are escaped, as in errors (see "Errors and exit codes").
 - Only shown when stderr is a terminal; piped or redirected runs print nothing extra.
   Code: `src/progress.rs` (`ProgressReporter`, `ProgressRead` counts bytes as they are read).
 
@@ -58,6 +59,10 @@ The output directory depends on the output mode flag (see "Flags"):
 
 ## Errors and exit codes
 - Any error prints one line to stderr and exits 1.
+- Names come from whoever made the archive, so control characters (C0, DEL, C1) in the whole line are
+  printed as `\x1b`, `\x0a` and so on; other Unicode stays as it is, and files on disk keep their real
+  names. `escape_control_chars` (`src/util/terminal.rs`) does it, in `main` and in
+  `TerminalProgress::set_message`: new output that can hold a name goes through it too.
 - Format failures are wrapped: `could not extract archive <a> to <out>: <cause>` and
   `could not create archive <out>: <cause>`. Causes are in `ExtractError` (`src/extract.rs`) and
   `ArchiveError` (`src/archive.rs`).

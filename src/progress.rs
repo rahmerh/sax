@@ -2,6 +2,8 @@ use std::io::{self, IsTerminal, Read};
 
 use indicatif::{ProgressBar, ProgressStyle};
 
+use crate::util::terminal::escape_control_chars;
+
 pub trait ProgressReporter {
     fn start(&mut self, action: &'static str, total: Option<u64>);
     fn set_message(&mut self, message: String);
@@ -66,7 +68,7 @@ impl ProgressReporter for TerminalProgress {
 
     fn set_message(&mut self, message: String) {
         if let Some(bar) = &self.bar {
-            bar.set_message(message);
+            bar.set_message(escape_control_chars(&message));
         }
     }
 
@@ -153,5 +155,20 @@ mod tests {
         // Assert
         assert_that!(out).is_equal_to(b"0123456789".to_vec());
         assert_that!(progress.bytes).is_equal_to(10);
+    }
+
+    #[test]
+    fn terminal_progress_should_escape_control_characters_in_the_message() {
+        // Arrange
+        let bar = ProgressBar::hidden();
+        let mut progress = TerminalProgress {
+            bar: Some(bar.clone()),
+        };
+
+        // Act
+        progress.set_message("evil\x1b[2J.txt".to_string());
+
+        // Assert
+        assert_that!(bar.message().as_str()).is_equal_to(r"evil\x1b[2J.txt");
     }
 }
