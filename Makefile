@@ -1,8 +1,8 @@
 # check: formatting and lint for Rust and bash, warnings as errors. fmt: fix the formatting.
-# test: unit tests with a 90% line-coverage gate, then the end-to-end tests, which don't count for it.
+# test: the unit tests. integration: the built command on temporary files.
 SH := .githooks/* packaging/*.sh
 
-.PHONY: check fmt test
+.PHONY: check fmt test integration
 
 check:
 	cargo fmt -- --check
@@ -15,5 +15,7 @@ fmt:
 	shfmt -i 2 -w $(SH)
 
 test:
-	cargo llvm-cov --locked --bins --fail-under-lines 90
-	cargo test --locked --test cli
+	cargo test --locked --bins
+
+integration:
+	cargo test --locked --test integration

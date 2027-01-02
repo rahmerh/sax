@@ -23,11 +23,12 @@ Code: `.github/workflows/`, `packaging/set-version.sh`, `packaging/publish-aur.s
 
 ## Checks and tests
 - No CI on pushes to `main`. `make check` (format and lint) runs in the pre-commit hook; run
-  `cargo test --locked` by hand before pushing.
-- `cargo test --locked` runs both levels: the unit tests inside each module, and the end-to-end tests in
-  `tests/cli.rs`, which run the built `sax` command. `make test` does the same with a 90% line-coverage
-  gate on the unit tests alone.
-- A release runs the tests again in `verify`, and nothing is published if they fail.
+  `make test` and `make integration` by hand before pushing.
+- `make integration` runs `tests/integration.rs`: the built `sax` command on temporary files. Most new tests
+  belong there: the normal case, the errors that matter, and one per fixed bug.
+- `make test` runs the unit tests inside each module, for tricky logic the command can't easily reach. There is
+  no coverage gate.
+- A release runs both again (`cargo test --locked`) in `verify`, and nothing is published if they fail.
 
 ## Cutting a release (`.github/workflows/publish.yml`)
 1. `git tag X.Y` on a commit on `main`, then `git push origin X.Y`. Nothing to bump or commit first. The
