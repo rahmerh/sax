@@ -83,6 +83,8 @@ With `--strip` (default; `--no-strip` turns it off):
   with `unsupported input type: <path>`.
 - zip times: the DOS time (as UTC) plus the `UT` extended timestamp, which unzip, 7-Zip, libarchive
   and sax read first, so times are right in every time zone.
+- zip sizes: a file of 4,000,000,000 bytes or more is stored as zip64, since plain zip stops at 4 GiB.
+  Smaller files stay plain zip, which every tool reads.
 - 7z modes: p7zip's attributes (`0x8000` + Unix mode in the high 16 bits), so 7-Zip restores them too.
   sevenz-rust2 writes them (`ArchiveEntry::from_path`).
 - An input with no file name (`/`, `..`) fails with `input path has no file name: <path>`.

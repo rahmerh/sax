@@ -264,7 +264,8 @@ impl EntryWriter for zip::ZipWriter<File> {
 fn zip_options(metadata: &fs::Metadata) -> Result<FullFileOptions<'static, 'static>, ArchiveError> {
     let mut options = FullFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
-        .unix_permissions(metadata.permissions().mode());
+        .unix_permissions(metadata.permissions().mode())
+        .large_file(metadata.is_file() && metadata.len() >= ZIP64_MIN_BYTES);
 
     if let Ok(modified) = metadata.modified() {
         // DOS time has no zone (sax writes UTC), so also store the Unix time in the extended
@@ -348,6 +349,10 @@ fn seven_z_entry(entry: &Entry) -> ArchiveEntry {
     let name = entry.name.to_string_lossy().replace('\\', "/");
     ArchiveEntry::from_path(entry.source, name)
 }
+
+/// Files from this size are stored as zip64. Plain zip stops at 4 GiB, compressed size included, and
+/// deflate makes data it can't shrink slightly larger, so this stays below that.
+const ZIP64_MIN_BYTES: u64 = 4_000_000_000;
 
 /// Zip extra field id for the extended timestamp ("UT"), and its flag for "holds mtime".
 const ZIP_EXTENDED_TIMESTAMP: u16 = 0x5455;
@@ -724,6 +729,26 @@ mod tests {
         let mut expected = b"UT\x05\x00\x01".to_vec();
         expected.extend_from_slice(&1_700_000_001_u32.to_le_bytes());
         assert_that!(entry.extra_data().unwrap().to_vec()).is_equal_to(expected);
+    }
+
+    #[test]
+    fn a_file_near_4_gib_gets_a_zip64_entry() {
+        // Compressing that much takes over a minute in a debug build, so this only starts the entry.
+        for (size, version_needed) in [(3_999_999_999, 20), (4_000_000_000, 45), (1 << 33, 45)] {
+            // Arrange: sparse, so it takes no disk space.
+            let temp_dir = TempDir::new().unwrap();
+            let input = File::create(temp_dir.path().join("big.bin")).unwrap();
+            input.set_len(size).unwrap();
+            let mut archive = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+
+            // Act
+            let options = zip_options(&input.metadata().unwrap()).unwrap();
+            archive.start_file("big.bin", options).unwrap();
+
+            // Assert: bytes 4 and 5 of the local header are the version needed, 4.5 for zip64.
+            let bytes = archive.finish().unwrap().into_inner();
+            assert_that!(u16::from_le_bytes([bytes[4], bytes[5]])).is_equal_to(version_needed);
+        }
     }
 
     #[test]
