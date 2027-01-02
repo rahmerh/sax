@@ -1,0 +1,24 @@
+[steps.check]
+about = "Formatting and lint for Rust and bash, warnings as errors; the pre-commit hook runs it"
+run = """
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+shellcheck .githooks/* packaging/*.sh
+shfmt -i 2 -d .githooks/* packaging/*.sh
+"""
+
+[steps.test]
+about = "The unit tests"
+run = "cargo test --locked --bins"
+
+[steps.integration]
+about = "The built command on temporary files"
+run = "cargo test --locked --test integration"
+
+[steps.fmt]
+about = "Format everything"
+queue = false
+run = """
+cargo fmt
+shfmt -i 2 -w .githooks/* packaging/*.sh
+"""

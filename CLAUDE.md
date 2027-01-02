@@ -27,14 +27,16 @@ update that file in the same commit. They describe sax as it is now, not its his
 - Nothing extracted may land outside the output directory: new extract code goes through `safe_join`
   (`src/util/fs.rs`).
 - Never overwrite an existing archive when creating one.
-- All work goes straight to `main` and nothing checks a push, so run `make check`, `make test` and `make integration` before pushing.
+- All work goes straight to `main` and nothing checks a push, so run `buildd check`, `buildd test` and `buildd integration` before pushing.
 - Never bump the version in `Cargo.toml`: it stays `0.0.0`, and a release is just an `X.Y` tag on `main`, no `v` (`docs/release.md`).
 - README.md is the user-facing page (crates.io and the repo show it). Keep its format list and config
   section in line with `docs/`.
 
 ## Commands
 
-- Build: `cargo build`
-- Test: `make test` (unit tests), `make integration` (the built command)
-- Check (format and lint, Rust and bash; the pre-commit hook runs it): `make check`, fix formatting with `make fmt`
+Steps are in `buildd.toml` (`buildd list`).
+
+- Build: `buildd run cargo build`
+- Test: `buildd test` (unit tests), `buildd integration` (the built command)
+- Check (format and lint, Rust and bash; the pre-commit hook runs it): `buildd check`, fix formatting with `buildd fmt`
 - Try it: `cargo run -- samples/sample.tar.gz /tmp/out` (`samples/` has one archive per format)
