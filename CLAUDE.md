@@ -34,7 +34,7 @@ update that file in the same commit. They describe sax as it is now, not its his
 
 ## Commands
 
-Steps are in `buildd.toml` (`buildd list`).
+Steps are in `buildd.toml` (`buildd list`), which is local only: gitignored, like `logo.svg`.
 
 - Build: `buildd run cargo build`
 - Test: `buildd test` (unit tests), `buildd integration` (the built command)

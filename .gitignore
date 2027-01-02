@@ -6,5 +6,7 @@ target/
 cspell.json
 
 
-# Notes for local Claude sessions, not for the public repo
+# Only for the user's own tools, not for the public repo
 BACKLOG.md
+/buildd.toml
+/logo.svg
